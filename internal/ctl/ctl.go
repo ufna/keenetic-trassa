@@ -23,9 +23,6 @@ var (
 	ErrPartial = errors.New("partially done")
 )
 
-// replyTimeout is the deadline for reading a command and, separately, for sending the reply.
-var replyTimeout = 10 * time.Second
-
 type request struct {
 	Cmd string `json:"cmd"`
 	Arg string `json:"arg"`
@@ -54,6 +51,11 @@ func (e *remoteError) Unwrap() error {
 
 // Serve starts listening on the socket. The returned Closer stops accepting and removes the socket file.
 func Serve(path string, h Handler) (io.Closer, error) {
+	return listen(path, h, 10*time.Second)
+}
+
+// Each connection gets this timeout for reading a command and again for sending the reply.
+func listen(path string, h Handler, replyTimeout time.Duration) (io.Closer, error) {
 	if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
 		c.Close()
 		return nil, fmt.Errorf("trassa is already running: socket %s responds", path)
@@ -73,13 +75,13 @@ func Serve(path string, h Handler) (io.Closer, error) {
 			if err != nil {
 				return
 			}
-			go serve(c, h)
+			go serve(c, h, replyTimeout)
 		}
 	}()
 	return l, nil
 }
 
-func serve(c net.Conn, h Handler) {
+func serve(c net.Conn, h Handler, replyTimeout time.Duration) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(replyTimeout))
 	var rq request

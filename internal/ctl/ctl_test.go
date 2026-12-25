@@ -142,14 +142,11 @@ func TestCallNoReply(t *testing.T) {
 // A slow command (rereading rules and rebuilding the address sets) still gets to reply if the client
 // is willing to wait: the reply deadline starts after the command completes.
 func TestSlowCommandStillAnswers(t *testing.T) {
-	old := replyTimeout
-	replyTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { replyTimeout = old })
 	path := sock(t)
-	srv, err := Serve(path, func(cmd, arg string) (string, error) {
+	srv, err := listen(path, func(cmd, arg string) (string, error) {
 		time.Sleep(300 * time.Millisecond)
 		return "done\n", nil
-	})
+	}, 200*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
