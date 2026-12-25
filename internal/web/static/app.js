@@ -58,7 +58,7 @@
     }
     var data = null;
     try { data = await r.json(); } catch (e) { data = null; }
-    if (r.status === 401 && path !== "/api/login") showLogin();
+    if (r.status === 401 && path.indexOf("/api/login") !== 0) showLogin();
     if (!r.ok) {
       var err = new Error((data && data.error) || ("error " + r.status));
       err.status = r.status;
@@ -674,9 +674,7 @@
     st.className = "status-line";
     $("login-go").disabled = true;
     try {
-      var ch = await api("GET", "/api/login");
-      var resp = TrassaHash.response(user, pass, ch.realm, ch.challenge);
-      await api("POST", "/api/login", { id: ch.id, login: user, response: resp });
+      await TrassaNdw4.signIn(api, user, pass);
       $("login-pass").value = "";
       $("login").hidden = true;
       st.textContent = "";

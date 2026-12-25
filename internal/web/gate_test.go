@@ -63,6 +63,31 @@ func TestPendingIsSingleUseAndLimited(t *testing.T) {
 	}
 }
 
+// An x-ndw4 sign-in takes its challenge for each step and puts it back for the next one, under the same
+// id and with a new expiry.
+func TestPendingKeptForNextStep(t *testing.T) {
+	var g gate
+	id, _ := g.addPending(&Challenge{Nonce: "n"}, g0)
+	ch, _ := g.takePending(id, g0)
+	later := g0.Add(pendingTTL - time.Second)
+	if stale := g.keepPending(id, ch, later); len(stale) != 0 {
+		t.Errorf("unexpected stale challenges: %d", len(stale))
+	}
+	if got, fresh := g.takePending(id, later.Add(pendingTTL-time.Second)); !fresh || got != ch {
+		t.Errorf("challenge put back: %v, %v", got, fresh)
+	}
+	// Putting one back makes room like adding one does.
+	g.keepPending(id, ch, g0)
+	for i := 0; i < maxPending-1; i++ {
+		g.addPending(&Challenge{}, g0)
+	}
+	ch2, _ := g.takePending(id, g0)
+	g.addPending(&Challenge{}, g0)
+	if stale := g.keepPending(id, ch2, g0); len(stale) != 1 || len(g.pending) != maxPending {
+		t.Errorf("evicted %d, challenges %d", len(stale), len(g.pending))
+	}
+}
+
 func TestLockout(t *testing.T) {
 	var g gate
 	for i := 0; i < maxFailures-1; i++ {

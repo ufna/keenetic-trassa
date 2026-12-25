@@ -73,6 +73,13 @@ func evict[V any](m map[string]V, expires func(V) time.Time, now time.Time, limi
 // addPending stores a challenge. It returns the challenge id and the challenges evicted or expired:
 // their firmware sessions must be closed.
 func (g *gate) addPending(ch *Challenge, now time.Time) (string, []*Challenge) {
+	id := newToken()
+	return id, g.keepPending(id, ch, now)
+}
+
+// keepPending stores a challenge under id: a new one, or one taken with takePending for the next
+// x-ndw4 step. It expires pendingTTL from now. It returns the challenges evicted or expired.
+func (g *gate) keepPending(id string, ch *Challenge, now time.Time) []*Challenge {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.pending == nil {
@@ -82,9 +89,8 @@ func (g *gate) addPending(ch *Challenge, now time.Time) (string, []*Challenge) {
 	for _, p := range evict(g.pending, func(p pendingLogin) time.Time { return p.expires }, now, maxPending) {
 		stale = append(stale, p.ch)
 	}
-	id := newToken()
 	g.pending[id] = pendingLogin{ch, now.Add(pendingTTL)}
-	return id, stale
+	return stale
 }
 
 // takePending hands out a challenge once. fresh == false means there is no challenge (ch == nil) or it

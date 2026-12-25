@@ -62,6 +62,9 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /api/login", s.guard(false, s.loginChallenge))
 	mux.HandleFunc("POST /api/login", s.guard(false, s.login))
+	mux.HandleFunc("POST /api/login/ndw4", s.guard(false, s.ndw4Start))
+	mux.HandleFunc("POST /api/login/ndw4/proof", s.guard(false, s.ndw4Proof))
+	mux.HandleFunc("POST /api/login/ndw4/finish", s.guard(false, s.ndw4Finish))
 	mux.HandleFunc("POST /api/logout", s.guard(false, s.logout))
 	mux.HandleFunc("GET /api/state", s.guard(true, s.state))
 	mux.HandleFunc("GET /api/rules", s.guard(true, s.rulesText))
@@ -175,7 +178,170 @@ func (s *Server) loginChallenge(w http.ResponseWriter, r *http.Request) {
 	}
 	id, stale := s.gate.addPending(ch, now)
 	s.release(stale...)
-	writeJSON(w, http.StatusOK, map[string]string{"id": id, "realm": ch.Realm, "challenge": ch.Nonce})
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "realm": ch.Realm, "challenge": ch.Nonce, "ndw4": ch.Ndw4})
+}
+
+// Stages of a login challenge: what the page may send with it next. The page answers a challenge
+// either the x-ndw2 way (POST /api/login) or in three x-ndw4 steps.
+const (
+	stageIssued  = iota // the x-ndw2 response or the first x-ndw4 step
+	stageStarted        // the x-ndw4 proof
+	stageSigned         // the x-ndw4 answer to the router's signature
+)
+
+// takeStage hands out a challenge for the step that follows stage. A challenge that has expired or is
+// at another stage is closed, and the page is told to start over.
+func (s *Server) takeStage(w http.ResponseWriter, id string, stage int, now time.Time) *Challenge {
+	ch, fresh := s.gate.takePending(id, now)
+	if fresh && ch.stage == stage {
+		return ch
+	}
+	if ch != nil {
+		s.release(ch)
+	}
+	writeError(w, http.StatusBadRequest, "the login challenge has expired — try again")
+	return nil
+}
+
+// openSession opens a page session after the router has accepted the sign-in.
+func (s *Server) openSession(w http.ResponseWriter, r *http.Request, login, how string, now time.Time) {
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: s.gate.newSession(now), Path: "/",
+		MaxAge: int(sessionTTL / time.Second), HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	s.logf("page sign-in: %s, login %q%s", clientIP(r), login, how)
+	writeJSON(w, http.StatusOK, map[string]string{"login": login})
+}
+
+func (s *Server) wrongPassword(w http.ResponseWriter, r *http.Request, login, how string) {
+	s.logf("failed page sign-in: %s, login %q%s", clientIP(r), login, how)
+	writeError(w, http.StatusUnauthorized, "wrong login or password")
+}
+
+type ndw4Request struct {
+	ID             string `json:"id"`
+	Login          string `json:"login"`
+	Nonce          string `json:"nonce"`
+	Proof          string `json:"proof"`
+	SignatureProof string `json:"signatureProof"`
+}
+
+const viaNdw4 = " (x-ndw4)"
+
+// ndw4Start passes the first x-ndw4 step: the login and the browser's nonce. The reply is the router's
+// salt, server nonce and Argon2id cost; or ndw4 false when the login's password predates x-ndw4, and
+// then the page signs in the older way with a new challenge.
+func (s *Server) ndw4Start(w http.ResponseWriter, r *http.Request) {
+	var in ndw4Request
+	if !readJSON(w, r, &in) {
+		return
+	}
+	now := s.now()
+	if wait, locked := s.gate.locked(now); locked {
+		writeError(w, http.StatusTooManyRequests, lockedMessage(wait))
+		return
+	}
+	ch := s.takeStage(w, in.ID, stageIssued, now)
+	if ch == nil {
+		return
+	}
+	if !ch.Ndw4 || in.Login == "" || len(in.Login) > 64 || !fixedBase64(in.Nonce, 16) {
+		s.release(ch)
+		writeError(w, http.StatusBadRequest, "an x-ndw4 sign-in needs a router that offers it, a login and a 16-byte nonce")
+		return
+	}
+	p, err := s.Auth.Ndw4Start(r.Context(), ch, in.Login, in.Nonce)
+	if err != nil {
+		s.release(ch)
+		writeError(w, http.StatusBadGateway, "the router could not check the sign-in: "+err.Error())
+		return
+	}
+	if p == nil {
+		s.release(ch)
+		if !ch.hasNdw2() {
+			s.gate.fail(now)
+			s.wrongPassword(w, r, in.Login, viaNdw4)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ndw4": false})
+		return
+	}
+	ch.stage = stageStarted
+	s.release(s.gate.keepPending(in.ID, ch, now)...)
+	writeJSON(w, http.StatusOK, map[string]any{"ndw4": true, "salt": p.Salt, "nonce": p.Nonce, "iter": p.Iter, "memcost": p.Memcost})
+}
+
+// ndw4Proof passes the browser's proof of the password and returns the router's signature.
+func (s *Server) ndw4Proof(w http.ResponseWriter, r *http.Request) {
+	var in ndw4Request
+	if !readJSON(w, r, &in) {
+		return
+	}
+	now := s.now()
+	if wait, locked := s.gate.locked(now); locked {
+		writeError(w, http.StatusTooManyRequests, lockedMessage(wait))
+		return
+	}
+	ch := s.takeStage(w, in.ID, stageStarted, now)
+	if ch == nil {
+		return
+	}
+	if !fixedBase64(in.Proof, 64) {
+		s.release(ch)
+		writeError(w, http.StatusBadRequest, "a 64-byte proof is required")
+		return
+	}
+	// Every proof is a password guess, and the firmware signs any: only the page can tell from the
+	// signature whether the password was right. So each counts as a failed sign-in until its sign-in
+	// completes (a sign-in clears the failures).
+	s.gate.fail(now)
+	sig, err := s.Auth.Ndw4Prove(r.Context(), ch, in.Proof)
+	if err != nil {
+		s.release(ch)
+		writeError(w, http.StatusBadGateway, "the router could not check the sign-in: "+err.Error())
+		return
+	}
+	if sig == "" {
+		s.release(ch)
+		s.wrongPassword(w, r, ch.login, viaNdw4)
+		return
+	}
+	ch.stage = stageSigned
+	s.release(s.gate.keepPending(in.ID, ch, now)...)
+	writeJSON(w, http.StatusOK, map[string]string{"signature": sig})
+}
+
+// ndw4Finish passes the browser's answer to the router's signature. An empty answer means the
+// signature does not fit the password the page has: a wrong password. There is no lockout check: the
+// attempt was counted at its proof.
+func (s *Server) ndw4Finish(w http.ResponseWriter, r *http.Request) {
+	var in ndw4Request
+	if !readJSON(w, r, &in) {
+		return
+	}
+	now := s.now()
+	ch := s.takeStage(w, in.ID, stageSigned, now)
+	if ch == nil {
+		return
+	}
+	if in.SignatureProof == "" {
+		s.release(ch)
+		s.wrongPassword(w, r, ch.login, viaNdw4)
+		return
+	}
+	if !fixedBase64(in.SignatureProof, 64) {
+		s.release(ch)
+		writeError(w, http.StatusBadRequest, "a 64-byte answer to the signature is required")
+		return
+	}
+	good, err := s.Auth.Ndw4Finish(r.Context(), ch, in.SignatureProof)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "the router could not check the sign-in: "+err.Error())
+		return
+	}
+	if !good {
+		s.wrongPassword(w, r, ch.login, viaNdw4)
+		return
+	}
+	s.openSession(w, r, ch.login, viaNdw4, now)
 }
 
 type loginRequest struct {
@@ -194,15 +360,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, lockedMessage(wait))
 		return
 	}
-	ch, fresh := s.gate.takePending(in.ID, now)
-	if !fresh {
-		if ch != nil {
-			s.release(ch)
-		}
-		writeError(w, http.StatusBadRequest, "the login challenge has expired — try again")
+	ch := s.takeStage(w, in.ID, stageIssued, now)
+	if ch == nil {
 		return
 	}
-	if in.Login == "" || len(in.Login) > 64 || len(in.Response) != 64 {
+	if !ch.hasNdw2() || in.Login == "" || len(in.Login) > 64 || len(in.Response) != 64 {
 		s.release(ch)
 		writeError(w, http.StatusBadRequest, "a login and a challenge response are required")
 		return
@@ -214,14 +376,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	if !good {
 		s.gate.fail(now)
-		s.logf("failed page sign-in: %s, login %q", clientIP(r), in.Login)
-		writeError(w, http.StatusUnauthorized, "wrong login or password")
+		s.wrongPassword(w, r, in.Login, "")
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: s.gate.newSession(now), Path: "/",
-		MaxAge: int(sessionTTL / time.Second), HttpOnly: true, SameSite: http.SameSiteStrictMode})
-	s.logf("page sign-in: %s, login %q", clientIP(r), in.Login)
-	writeJSON(w, http.StatusOK, map[string]string{"login": in.Login})
+	s.openSession(w, r, in.Login, "", now)
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {

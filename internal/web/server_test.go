@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,11 +24,15 @@ import (
 
 const rulesText = "exit vpn = Wireguard2\ndefault direct\nyoutube.com -> vpn\n"
 
-// fakeAuth is a router with login admin and password secret; it counts released challenges.
+// fakeAuth is a router with login admin and password secret; it counts released challenges. With
+// ndw4 it offers x-ndw4 too, and with keys admin's password is kept for x-ndw4 (testAccount).
 type fakeAuth struct {
 	mu       sync.Mutex
 	n        int
 	released int
+	ndw4     bool
+	keys     bool
+	proved   map[*Challenge]bool
 }
 
 func (f *fakeAuth) Release(ctx context.Context, ch *Challenge) {
@@ -46,7 +51,37 @@ func (f *fakeAuth) Challenge(ctx context.Context) (*Challenge, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.n++
-	return &Challenge{Realm: "Netcraze Giga", Nonce: fmt.Sprintf("nonce%d", f.n)}, nil
+	return &Challenge{Realm: "Netcraze Giga", Nonce: fmt.Sprintf("nonce%d", f.n), Ndw4: f.ndw4}, nil
+}
+
+func (f *fakeAuth) Ndw4Start(ctx context.Context, ch *Challenge, login, nonce string) (*Ndw4Params, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if login != "admin" || !f.keys {
+		return nil, nil
+	}
+	ch.login, ch.serverNonce = login, testAccount.Nonce
+	return &Ndw4Params{Salt: testAccount.Salt, Nonce: testAccount.Nonce, Iter: testAccount.Iter, Memcost: testAccount.Memcost}, nil
+}
+
+func (f *fakeAuth) Ndw4Prove(ctx context.Context, ch *Challenge, proof string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.proved == nil {
+		f.proved = map[*Challenge]bool{}
+	}
+	f.proved[ch] = proof == testAccount.Proof
+	if f.proved[ch] {
+		return testAccount.Signature, nil
+	}
+	return b64(bytes.Repeat([]byte{9}, 64)), nil
+}
+
+func (f *fakeAuth) Ndw4Finish(ctx context.Context, ch *Challenge, signatureProof string) (bool, error) {
+	f.Release(ctx, ch)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.proved[ch] && signatureProof == testAccount.SignatureProof, nil
 }
 
 func (f *fakeAuth) Verify(ctx context.Context, ch *Challenge, login, response string) (bool, error) {
@@ -113,22 +148,243 @@ func decode[T any](t *testing.T, b []byte) T {
 	return v
 }
 
-// login signs in with password and returns the status code of the sign-in.
-func (e *env) login(password string) int {
+// challengeReply is the answer to GET /api/login.
+type challengeReply struct {
+	ID, Realm, Challenge string
+	Ndw4                 bool
+}
+
+// challenge gets a login challenge; ok is false when none was issued.
+func (e *env) challenge() (challengeReply, int) {
 	e.t.Helper()
 	code, b, _ := e.do(http.MethodGet, "/api/login", nil)
 	if code != http.StatusOK {
-		return code
+		return challengeReply{}, code
 	}
-	ch := decode[map[string]string](e.t, b)
-	code, _, resp := e.do(http.MethodPost, "/api/login", map[string]string{
-		"id": ch["id"], "login": "admin", "response": answer("admin", password, ch["realm"], ch["challenge"])})
+	return decode[challengeReply](e.t, b), code
+}
+
+func (e *env) keepCookie(resp *http.Response) {
 	for _, c := range resp.Cookies() {
 		if c.Name == cookieName {
 			e.cookie = c
 		}
 	}
+}
+
+// login signs in with password and returns the status code of the sign-in.
+func (e *env) login(password string) int {
+	e.t.Helper()
+	ch, code := e.challenge()
+	if code != http.StatusOK {
+		return code
+	}
+	code, _, resp := e.do(http.MethodPost, "/api/login", map[string]string{
+		"id": ch.ID, "login": "admin", "response": answer("admin", password, ch.Realm, ch.Challenge)})
+	e.keepCookie(resp)
 	return code
+}
+
+// ndw4Login signs in the x-ndw4 way, as ndw4.js does: with the right password the proof and the answer
+// to the signature are testAccount's; with a wrong one the proof is wrong, the signature does not fit,
+// and the page says so with an empty answer. It returns the status code of the last step.
+func (e *env) ndw4Login(right bool) int {
+	e.t.Helper()
+	ch, code := e.challenge()
+	if code != http.StatusOK {
+		return code
+	}
+	if code, b, _ := e.do("POST", "/api/login/ndw4", map[string]string{"id": ch.ID, "login": "admin", "nonce": testClientNonce}); code != 200 {
+		return code
+	} else if p := decode[map[string]any](e.t, b); p["ndw4"] != true || p["salt"] != testAccount.Salt || p["nonce"] != testAccount.Nonce {
+		e.t.Fatalf("first step: %s", b)
+	}
+	proof, answer := testAccount.Proof, testAccount.SignatureProof
+	if !right {
+		proof, answer = wrongProof, ""
+	}
+	if code, b, _ := e.do("POST", "/api/login/ndw4/proof", map[string]string{"id": ch.ID, "proof": proof}); code != 200 {
+		return code
+	} else if sig := decode[map[string]string](e.t, b)["signature"]; right != (sig == testAccount.Signature) {
+		e.t.Fatalf("signature: %s", b)
+	}
+	code, _, resp := e.do("POST", "/api/login/ndw4/finish", map[string]string{"id": ch.ID, "signatureProof": answer})
+	e.keepCookie(resp)
+	return code
+}
+
+func newNdw4Env(t *testing.T) (*env, *fakeAuth) {
+	e := newEnv(t)
+	auth := e.srv.Auth.(*fakeAuth)
+	auth.ndw4, auth.keys = true, true
+	return e, auth
+}
+
+func TestLoginNdw4(t *testing.T) {
+	e, _ := newNdw4Env(t)
+	if ch, _ := e.challenge(); !ch.Ndw4 {
+		t.Fatalf("the challenge does not say the router offers x-ndw4: %+v", ch)
+	}
+	if code := e.ndw4Login(true); code != 200 || e.cookie == nil {
+		t.Fatalf("sign-in: %d", code)
+	}
+	if code, _, _ := e.do("GET", "/api/state", nil); code != 200 {
+		t.Errorf("after sign-in: %d", code)
+	}
+}
+
+func TestLoginNdw4WrongPasswordAndLockout(t *testing.T) {
+	e, _ := newNdw4Env(t)
+	for i := 0; i < maxFailures; i++ {
+		if code := e.ndw4Login(false); code != 401 {
+			t.Fatalf("attempt %d: %d", i+1, code)
+		}
+	}
+	if code := e.ndw4Login(true); code != 429 || e.cookie != nil {
+		t.Errorf("after %d failures sign-in must be locked: %d", maxFailures, code)
+	}
+	e.now = e.now.Add(failWindow)
+	if code := e.ndw4Login(true); code != 200 {
+		t.Errorf("after a pause: %d", code)
+	}
+}
+
+// The firmware signs any proof, so trassa cannot see a wrong password: each proof counts as a failed
+// sign-in until its sign-in completes, and proofs left unanswered still count.
+func TestLoginNdw4ProofsCount(t *testing.T) {
+	e, _ := newNdw4Env(t)
+	for i := 0; i < maxFailures; i++ {
+		e.now = e.now.Add(challengeEvery)
+		ch, _ := e.challenge()
+		e.do("POST", "/api/login/ndw4", map[string]string{"id": ch.ID, "login": "admin", "nonce": testClientNonce})
+		if code, _, _ := e.do("POST", "/api/login/ndw4/proof", map[string]string{"id": ch.ID, "proof": wrongProof}); code != 200 {
+			t.Fatalf("proof %d: %d", i+1, code)
+		}
+	}
+	if _, code := e.challenge(); code != 429 {
+		t.Errorf("after %d unanswered proofs: %d", maxFailures, code)
+	}
+}
+
+// A sign-in whose proof made the last allowed failure still completes; success clears the failures.
+func TestLoginNdw4AfterFailures(t *testing.T) {
+	e, _ := newNdw4Env(t)
+	for i := 0; i < maxFailures-1; i++ {
+		e.now = e.now.Add(challengeEvery)
+		e.ndw4Login(false)
+	}
+	e.now = e.now.Add(challengeEvery)
+	if code := e.ndw4Login(true); code != 200 {
+		t.Fatalf("right password after %d failures: %d", maxFailures-1, code)
+	}
+	e.cookie = nil
+	for i := 0; i < maxFailures-1; i++ {
+		e.now = e.now.Add(challengeEvery)
+		if code := e.ndw4Login(false); code != 401 {
+			t.Errorf("failures start over: attempt %d: %d", i+1, code)
+		}
+	}
+}
+
+// A password set before firmware 5.2 has no x-ndw4 form: the first step says so, the challenge is
+// closed, and the page signs in the older way with a new one — no failure counted.
+func TestLoginNdw4FallsBackToOlderPassword(t *testing.T) {
+	e, auth := newNdw4Env(t)
+	auth.keys = false
+	ch, _ := e.challenge()
+	code, b, _ := e.do("POST", "/api/login/ndw4", map[string]string{"id": ch.ID, "login": "admin", "nonce": testClientNonce})
+	if p := decode[map[string]any](t, b); code != 200 || p["ndw4"] != false || p["salt"] != nil {
+		t.Fatalf("first step: %d %s", code, b)
+	}
+	waitFor(t, func() bool { _, r := auth.count(); return r == 1 }, "the challenge's firmware session is not closed")
+	if code, _, _ := e.do("POST", "/api/login/ndw4/proof", map[string]string{"id": ch.ID, "proof": testAccount.Proof}); code != 400 {
+		t.Errorf("the closed challenge used again: %d", code)
+	}
+	for i := 0; i < maxFailures; i++ {
+		e.now = e.now.Add(challengeEvery)
+		ch, _ := e.challenge()
+		e.do("POST", "/api/login/ndw4", map[string]string{"id": ch.ID, "login": "admin", "nonce": testClientNonce})
+	}
+	if code := e.login("secret"); code != 200 {
+		t.Errorf("the older sign-in: %d", code)
+	}
+}
+
+// Each step takes only the challenge at the stage before it; any other use closes the challenge.
+func TestLoginNdw4StepsInOrder(t *testing.T) {
+	e, auth := newNdw4Env(t)
+	start := map[string]string{"login": "admin", "nonce": testClientNonce}
+	proof := map[string]string{"proof": testAccount.Proof}
+	finish := map[string]string{"signatureProof": testAccount.SignatureProof}
+	with := func(m map[string]string, id string) map[string]string {
+		out := map[string]string{"id": id}
+		for k, v := range m {
+			out[k] = v
+		}
+		return out
+	}
+	type step struct {
+		path string
+		body map[string]string
+	}
+	ndw2 := func(ch challengeReply) step {
+		return step{"/api/login", map[string]string{"login": "admin", "response": answer("admin", "secret", ch.Realm, ch.Challenge)}}
+	}
+	cases := []struct {
+		name   string
+		before []step
+		bad    func(challengeReply) step
+	}{
+		{"proof first", nil, func(challengeReply) step { return step{"/api/login/ndw4/proof", proof} }},
+		{"answer first", nil, func(challengeReply) step { return step{"/api/login/ndw4/finish", finish} }},
+		{"answer before proof", []step{{"/api/login/ndw4", start}}, func(challengeReply) step { return step{"/api/login/ndw4/finish", finish} }},
+		{"start twice", []step{{"/api/login/ndw4", start}}, func(challengeReply) step { return step{"/api/login/ndw4", start} }},
+		{"x-ndw2 after start", []step{{"/api/login/ndw4", start}}, ndw2},
+		{"proof twice", []step{{"/api/login/ndw4", start}, {"/api/login/ndw4/proof", proof}}, func(challengeReply) step { return step{"/api/login/ndw4/proof", proof} }},
+		{"short nonce", nil, func(challengeReply) step {
+			return step{"/api/login/ndw4", map[string]string{"login": "admin", "nonce": b64([]byte("short"))}}
+		}},
+		{"no login", nil, func(challengeReply) step { return step{"/api/login/ndw4", map[string]string{"nonce": testClientNonce}} }},
+		{"short proof", []step{{"/api/login/ndw4", start}}, func(challengeReply) step {
+			return step{"/api/login/ndw4/proof", map[string]string{"proof": b64([]byte("short"))}}
+		}},
+		{"short answer", []step{{"/api/login/ndw4", start}, {"/api/login/ndw4/proof", proof}}, func(challengeReply) step {
+			return step{"/api/login/ndw4/finish", map[string]string{"signatureProof": b64([]byte("short"))}}
+		}},
+	}
+	for _, c := range cases {
+		e.now = e.now.Add(time.Minute)
+		ch, _ := e.challenge()
+		for _, s := range c.before {
+			if code, b, _ := e.do("POST", s.path, with(s.body, ch.ID)); code != 200 {
+				t.Fatalf("%s: %s: %d %s", c.name, s.path, code, b)
+			}
+		}
+		_, released := auth.count()
+		bad := c.bad(ch)
+		if code, _, _ := e.do("POST", bad.path, with(bad.body, ch.ID)); code != 400 {
+			t.Errorf("%s: %d", c.name, code)
+		}
+		waitFor(t, func() bool { _, r := auth.count(); return r == released+1 }, c.name+": the challenge's firmware session is not closed")
+	}
+
+	// A router that does not offer x-ndw4 gets no x-ndw4 steps.
+	auth.ndw4 = false
+	ch, _ := e.challenge()
+	if code, _, _ := e.do("POST", "/api/login/ndw4", with(start, ch.ID)); code != 400 {
+		t.Errorf("x-ndw4 on a router that does not offer it: %d", code)
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool, msg string) {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Error(msg)
 }
 
 func TestLogin(t *testing.T) {
@@ -169,9 +425,8 @@ func TestLoginWrongPasswordAndLockout(t *testing.T) {
 
 func TestChallengeIsSingleUse(t *testing.T) {
 	e := newEnv(t)
-	_, b, _ := e.do("GET", "/api/login", nil)
-	ch := decode[map[string]string](t, b)
-	body := map[string]string{"id": ch["id"], "login": "admin", "response": answer("admin", "secret", ch["realm"], ch["challenge"])}
+	ch, _ := e.challenge()
+	body := map[string]string{"id": ch.ID, "login": "admin", "response": answer("admin", "secret", ch.Realm, ch.Challenge)}
 	if code, _, _ := e.do("POST", "/api/login", body); code != 200 {
 		t.Fatalf("first time: %d", code)
 	}
@@ -235,7 +490,7 @@ func TestPageIsServed(t *testing.T) {
 	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") {
 		t.Errorf("CSP: %q", csp)
 	}
-	for _, f := range []string{"/app.js", "/hash.js", "/style.css", "/icon.svg"} {
+	for _, f := range []string{"/app.js", "/hash.js", "/ndw4.js", "/style.css", "/icon.svg"} {
 		if code, _, _ := e.do("GET", f, nil); code != 200 {
 			t.Errorf("%s: %d", f, code)
 		}
@@ -385,11 +640,10 @@ func TestStaleChallengesAreReleased(t *testing.T) {
 		t.Errorf("released challenges %d, want %d", r, want)
 	}
 	waitReleased(1)
-	_, b, _ := e.do("GET", "/api/login", nil) // evicts one more
-	ch := decode[map[string]string](t, b)
+	ch, _ := e.challenge() // evicts one more
 	e.now = e.now.Add(pendingTTL)
 	code, _, _ := e.do("POST", "/api/login", map[string]string{
-		"id": ch["id"], "login": "admin", "response": answer("admin", "secret", ch["realm"], ch["challenge"])})
+		"id": ch.ID, "login": "admin", "response": answer("admin", "secret", ch.Realm, ch.Challenge)})
 	if code != 400 {
 		t.Errorf("expired challenge: %d", code)
 	}

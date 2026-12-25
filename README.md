@@ -292,8 +292,9 @@ Check a file on your computer with `build/trassa check rules.conf` and ask about
 ## Web page
 
 `http://<router>:8090` (the address is in `/opt/etc/trassa/web.args`). Sign in with the
-router's administrator login and password: the page checks them with the firmware itself, and
-the password never leaves the browser (only a response to a one-time challenge does).
+router's administrator login and password. The firmware checks the login. The password stays in
+the browser, which sends only responses to one-time challenges. The page uses `x-ndw4` when
+KeeneticOS 5.2 offers it for your account and `x-ndw2` for older accounts and firmware.
 
 On the page: the rules editor with errors and warnings by line, "why" for any name, address or
 link, the state of the exits and tunnels, the version history with one-click restore (the last

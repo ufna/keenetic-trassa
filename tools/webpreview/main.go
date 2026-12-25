@@ -55,6 +55,19 @@ func (demoAuth) Verify(ctx context.Context, ch *web.Challenge, login, response s
 
 func (demoAuth) Release(ctx context.Context, ch *web.Challenge) {}
 
+// The demo router offers only x-ndw2, so the page never takes the x-ndw4 steps.
+func (demoAuth) Ndw4Start(ctx context.Context, ch *web.Challenge, login, nonce string) (*web.Ndw4Params, error) {
+	return nil, nil
+}
+
+func (demoAuth) Ndw4Prove(ctx context.Context, ch *web.Challenge, proof string) (string, error) {
+	return "", nil
+}
+
+func (demoAuth) Ndw4Finish(ctx context.Context, ch *web.Challenge, signatureProof string) (bool, error) {
+	return false, nil
+}
+
 // signIn signs in to the page and returns the session cookie. do performs a request.
 func signIn(do func(*http.Request) (*http.Response, error), base, password string) (*http.Cookie, error) {
 	req, _ := http.NewRequest(http.MethodGet, base+"/api/login", nil)
@@ -63,11 +76,14 @@ func signIn(do func(*http.Request) (*http.Response, error), base, password strin
 	if err != nil {
 		return nil, err
 	}
-	var ch map[string]string
-	json.NewDecoder(resp.Body).Decode(&ch)
+	var ch struct{ ID, Realm, Challenge string }
+	err = json.NewDecoder(resp.Body).Decode(&ch)
 	resp.Body.Close()
-	body, _ := json.Marshal(map[string]string{"id": ch["id"], "login": "admin",
-		"response": answer("admin", password, ch["realm"], ch["challenge"])})
+	if err != nil || resp.StatusCode != http.StatusOK || ch.Realm == "" || ch.Challenge == "" {
+		return nil, fmt.Errorf("preview requires an x-ndw2 login challenge (status %d)", resp.StatusCode)
+	}
+	body, _ := json.Marshal(map[string]string{"id": ch.ID, "login": "admin",
+		"response": answer("admin", password, ch.Realm, ch.Challenge)})
 	req, _ = http.NewRequest(http.MethodPost, base+"/api/login", strings.NewReader(string(body)))
 	req.Header.Set("X-Trassa", "1")
 	req.Header.Set("Content-Type", "application/json")
