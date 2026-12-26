@@ -120,15 +120,30 @@ func sameExits(a, b map[string]exits.Choice) bool {
 }
 
 // handler executes commands that arrive over the control socket. stop asks the daemon to stop.
-func handler(eng *engine.Engine, reload func() (string, error), stop func()) ctl.Handler {
+func handler(eng *engine.Engine, reload func() (string, error), stop func(), virtual *virtualIPControl) ctl.Handler {
 	return func(cmd, arg string) (string, error) {
 		switch cmd {
 		case "why":
 			return eng.Why(arg, time.Now())
 		case "status":
 			return eng.Status(time.Now()), nil
+		case "virtualip":
+			on, err := strconv.ParseBool(arg)
+			if err != nil {
+				return "", err
+			}
+			if virtual == nil {
+				return "observe mode", nil
+			}
+			return "", virtual.set(on)
 		case "state":
-			b, err := json.Marshal(eng.State())
+			var state ctl.State
+			if virtual == nil {
+				state = eng.State()
+			} else {
+				state = virtual.state()
+			}
+			b, err := json.Marshal(state)
 			return string(b), err
 		case "reload":
 			return reload()
@@ -174,6 +189,7 @@ func watchStall(idle func() time.Duration, limit, every time.Duration, stop <-ch
 type packetQueue interface {
 	Recv() (nfq.Packet, error)
 	Accept(id uint32) error
+	Replace(id uint32, packet []byte) error
 }
 
 // maxQueueErrors is how many consecutive queue failures mean the queue is broken.
@@ -186,7 +202,7 @@ var pumpErrorPause = 200 * time.Millisecond
 // It returns nil when asked to stop and an error if the queue stopped working: then the daemon
 // is better off exiting — the kernel starts passing packets by itself and the supervisor
 // restarts the daemon.
-func pump(q packetQueue, handle func(raw []byte), beat func(), stopping func() bool, logf func(string, ...any)) error {
+func pump(q packetQueue, handle func(raw []byte) []byte, beat func(), stopping func() bool, logf func(string, ...any)) error {
 	failures := 0
 	for !stopping() {
 		beat()
@@ -203,8 +219,17 @@ func pump(q packetQueue, handle func(raw []byte), beat func(), stopping func() b
 			time.Sleep(pumpErrorPause)
 			continue
 		}
-		safely(handle, p.Payload, logf)
-		if err := q.Accept(p.ID); err != nil {
+		if packet := safely(handle, p.Payload, logf); packet != nil {
+			if err = q.Replace(p.ID, packet); err != nil {
+				// The larger verdict could not be sent. Release the original
+				// rather than leaving the DNS request waiting in the queue.
+				logf("replacing DNS answer: %v", err)
+				err = q.Accept(p.ID)
+			}
+		} else {
+			err = q.Accept(p.ID)
+		}
+		if err != nil {
 			failures++
 			logf("verdict: %v", err)
 			if failures >= maxQueueErrors {
@@ -218,13 +243,13 @@ func pump(q packetQueue, handle func(raw []byte), beat func(), stopping func() b
 }
 
 // safely calls handle and survives its panic: the packet is still released afterwards.
-func safely(handle func(raw []byte), raw []byte, logf func(string, ...any)) {
+func safely(handle func(raw []byte) []byte, raw []byte, logf func(string, ...any)) []byte {
 	defer func() {
 		if r := recover(); r != nil {
 			logf("panic while parsing a packet: %v", r)
 		}
 	}()
-	handle(raw)
+	return handle(raw)
 }
 
 // parseOffset parses a UTC offset in the form printed by "date +%z": +0300, -0530.
@@ -275,6 +300,8 @@ func cmdRun(args []string, errw io.Writer) int {
 	queue := fs.Uint("queue", 5353, "")
 	only := fs.String("only", "", "")
 	route := fs.Bool("route", false, "")
+	split := fs.Bool("virtualip", true, "")
+	fs.BoolVar(split, "fakeip", true, "") // old preview option
 	source := fs.String("source", "", "")
 	statePath := fs.String("state", "/opt/var/lib/trassa/state", "")
 	rci := fs.String("rci", "http://127.0.0.1:79", "")
@@ -349,6 +376,16 @@ func cmdRun(args []string, errw io.Writer) int {
 		sink = router
 	}
 	eng := engine.New(cfg, sink, logger.Printf, time.Now())
+	var virtual *virtualIPControl
+	if router != nil {
+		virtual = &virtualIPControl{eng: eng, source: sourceAddr, statePath: *statePath}
+		if *split {
+			if err := virtual.set(true); err != nil {
+				virtual.unavailable(err)
+				logger.Printf("VirtualIp unavailable, keeping ordinary routing: %v", err)
+			}
+		}
+	}
 	reload := reloader(*rulesPath, eng, validate)
 
 	// refreshExits asks the firmware about the tunnels and changes the routes if anything changed.
@@ -418,7 +455,7 @@ func cmdRun(args []string, errw io.Writer) int {
 		default:
 		}
 	}
-	srv, err := ctl.Serve(sockPath(), handler(eng, reloadAndKick, requestStop))
+	srv, err := ctl.Serve(sockPath(), handler(eng, reloadAndKick, requestStop, virtual))
 	if err != nil {
 		logger.Printf("control socket: %v", err)
 		return 1
@@ -437,7 +474,7 @@ func cmdRun(args []string, errw io.Writer) int {
 			f.Close()
 			logger.Printf("claims restored from the saved state: %d", n)
 		}
-		if err := eng.Resync(); err != nil {
+		if err := virtual.resync(); err != nil {
 			// The error is already logged. Routing mode does not work without address sets and routes.
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			dataplane.Teardown(ctx, dataplane.Exec{})
@@ -447,6 +484,9 @@ func cmdRun(args []string, errw io.Writer) int {
 		}
 	}
 
+	if eng.VirtualIPEnabled() {
+		mode += " with VirtualIp"
+	}
 	q, err := nfq.Open(tap.Queue)
 	if err != nil {
 		logger.Printf("packet queue %d: %v", tap.Queue, err)
@@ -476,7 +516,7 @@ func cmdRun(args []string, errw io.Writer) int {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		err := pump(q, func(raw []byte) { eng.HandlePacket(time.Now(), raw) },
+		err := pump(q, func(raw []byte) []byte { return eng.HandlePacket(time.Now(), raw) },
 			func() { beat.Store(int64(time.Since(started))) }, stopping.Load, logger.Printf)
 		if err != nil {
 			failed <- err
@@ -500,11 +540,6 @@ func cmdRun(args []string, errw io.Writer) int {
 	// shutdown removes the rule, waits for the packet loop and closes the queue — in this order:
 	// packets must not wait for a verdict that will never come.
 	shutdown := func() {
-		if router != nil {
-			if err := saveState(*statePath, eng); err != nil {
-				logger.Printf("state not saved: %v", err)
-			}
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		tap.Remove(ctx, runner)
 		cancel()
@@ -516,6 +551,9 @@ func cmdRun(args []string, errw io.Writer) int {
 		}
 		q.Close()
 		if router != nil {
+			if err := saveState(*statePath, eng); err != nil {
+				logger.Printf("state not saved: %v", err)
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			dataplane.Teardown(ctx, runner)
 			cancel()
@@ -554,7 +592,8 @@ func cmdRun(args []string, errw io.Writer) int {
 	defer exitsTick.Stop()
 	devicesTick := time.NewTicker(30 * time.Second)
 	defer devicesTick.Stop()
-	// The state is on flash: written rarely, and on every stop.
+	// The main claims file is written rarely and on every stop.
+	// VirtualIp leases have a separate journal, synced before answering.
 	stateTick := time.NewTicker(30 * time.Minute)
 	defer stateTick.Stop()
 	for {

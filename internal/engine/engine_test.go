@@ -246,24 +246,29 @@ func TestIgnoresWhatIsNotAnAnswer(t *testing.T) {
 }
 
 func TestTickExpires(t *testing.T) {
-	sink := &fakeSink{}
-	e, _ := newEngine(t, sink)
-	e.HandlePacket(t0, answer("video.example", "1.1.1.1"))
-	e.Tick(t0.Add(30 * time.Minute))
-	e.Tick(t0.Add(61 * time.Minute))
-	want := "1.1.1.1 - => vpn strict\n1.1.1.1 vpn strict => -"
-	if got := strings.Join(sink.got, "\n"); got != want {
-		t.Errorf("changes:\n%s\nwant:\n%s", got, want)
-	}
-}
-
-func TestHugeTTLIsCapped(t *testing.T) {
-	sink := &fakeSink{}
-	e, _ := newEngine(t, sink)
-	e.HandlePacket(t0, ipv4(53, dns("video.example", 0x8180, a("video.example", 0xffffffff, "1.1.1.1"))))
-	e.Tick(t0.Add(25 * time.Hour))
-	if len(sink.got) != 2 {
-		t.Errorf("a claim with a huge TTL did not expire within a day: %v", sink.got)
+	for _, tc := range []struct {
+		ttl  uint32
+		want time.Duration
+	}{
+		{0, 15 * time.Minute},
+		{60, 15 * time.Minute},
+		{1800, 30 * time.Minute},
+		{0xffffffff, 24 * time.Hour},
+	} {
+		t.Run(fmt.Sprintf("ttl_%d", tc.ttl), func(t *testing.T) {
+			sink := &fakeSink{}
+			e, _ := newEngine(t, sink)
+			e.HandlePacket(t0, ipv4(53, dns("video.example", 0x8180, a("video.example", tc.ttl, "1.1.1.1"))))
+			expires := t0.Add(tc.want)
+			e.Tick(expires.Add(-time.Second))
+			if !slices.Equal(sink.got, []string{"1.1.1.1 - => vpn strict"}) {
+				t.Fatalf("changes before expiry: %v", sink.got)
+			}
+			e.Tick(expires)
+			if !slices.Equal(sink.got[1:], []string{"1.1.1.1 vpn strict => -"}) {
+				t.Errorf("changes at expiry: %v", sink.got[1:])
+			}
+		})
 	}
 }
 

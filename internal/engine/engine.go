@@ -17,12 +17,13 @@ import (
 	"github.com/ufna/keenetic-trassa/internal/dnsmsg"
 	"github.com/ufna/keenetic-trassa/internal/ippkt"
 	"github.com/ufna/keenetic-trassa/internal/rules"
+	"github.com/ufna/keenetic-trassa/internal/virtualip"
 )
 
 // Limits protect the router from a home-network device that floods it with "answers":
 // everything stored or logged is bounded regardless of what the packets contain.
 const (
-	minTTL         = time.Hour
+	minTTL         = 15 * time.Minute
 	maxTTL         = 24 * time.Hour
 	maxClaims      = 20000 // claims held in memory in total
 	maxPerAddr     = 16    // claims per address
@@ -60,6 +61,7 @@ type observation struct {
 }
 
 type Engine struct {
+	virtual *aliases
 	mu      sync.Mutex
 	cfg     *rules.Config
 	store   *claims.Store
@@ -97,8 +99,8 @@ func (e *Engine) snapshot() Stats {
 	return s
 }
 
-// HandlePacket processes one packet from the queue. raw starts with the IP header.
-func (e *Engine) HandlePacket(now time.Time, raw []byte) {
+// HandlePacket returns a replacement IP packet, or nil to accept the original.
+func (e *Engine) HandlePacket(now time.Time, raw []byte) (replacement []byte) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.stats.Packets++
@@ -121,6 +123,7 @@ func (e *Engine) HandlePacket(now time.Time, raw []byte) {
 		e.stats.Skipped++
 		return
 	}
+	complete := len(wire) <= maxChain && len(addrs) <= maxAnswerAddrs
 	if len(wire) > maxChain {
 		wire = wire[:maxChain]
 	}
@@ -157,21 +160,39 @@ func (e *Engine) HandlePacket(now time.Time, raw []byte) {
 	}
 	e.remember(o)
 	life := time.Duration(ttl) * time.Second
+	if e.virtual != nil {
+		// An out-of-scope client gets the real address for every domain.
+		// Learning its answers would undo the selected client's split.
+		if e.virtual.source.IsValid() && client != e.virtual.source {
+			return
+		}
+		if complete && len(names) == len(wire) {
+			replacement, addrs = e.split(now, raw, u, m, names, addrs, life)
+		}
+		if len(addrs) == 0 {
+			return
+		}
+	}
 	if life > maxTTL {
 		life = maxTTL
 	}
 	// Without device lists the asking device's decision is everyone's: no rule, nothing to keep.
-	if (d.Rule == nil || d.Rule.All) && len(e.cfg.Devices) == 0 {
+	if (d.Rule == nil || d.Rule.All) && len(e.cfg.Devices) == 0 && e.virtual == nil {
 		return
 	}
-	e.apply(e.store.Observe(now, names, addrs, life), fmt.Sprintf("%s asked for %s", o.who(), names[0]))
+	e.apply(e.refreshAliases(e.store.Observe(now, names, addrs, life)), fmt.Sprintf("%s asked for %s", o.who(), names[0]))
+	return
 }
 
 // Tick drops claims that have expired.
 func (e *Engine) Tick(now time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.apply(e.store.Expire(now), "expired")
+	ch := e.store.Expire(now)
+	if e.virtual != nil {
+		ch = e.expireAliases(now, ch)
+	}
+	e.apply(e.refreshAliases(ch), "expired")
 }
 
 // Reload switches the daemon to new rules without losing the observations gathered so far.
@@ -181,6 +202,9 @@ func (e *Engine) Tick(now time.Time) {
 func (e *Engine) Reload(cfg *rules.Config) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.virtual != nil {
+		cfg = cfg.WithQuestionNegations(true)
+	}
 	e.cfg = cfg
 	old := e.devs
 	e.devs = devices.Resolve(cfg, e.hosts)
@@ -208,7 +232,14 @@ func (e *Engine) rebuild() error {
 	if e.sink == nil {
 		return nil
 	}
-	err := e.sink.Rebuild(e.cfg, e.devs.Sources(), e.store.Entries())
+	entries := e.store.Entries()
+	if e.virtual != nil {
+		entries = e.aliasEntries(entries)
+		e.virtual.sink.ConfigureAliases(e.virtual.pool.Translations())
+	} else if sink, ok := e.sink.(aliasSink); ok {
+		sink.ConfigureAliases(nil)
+	}
+	err := e.sink.Rebuild(e.cfg, e.devs.Sources(), entries)
 	e.dirty = err != nil
 	e.built = e.built || err == nil
 	if err != nil {
@@ -436,6 +467,16 @@ func (e *Engine) Why(subject string, now time.Time) (string, error) {
 		return "", err
 	}
 	var b strings.Builder
+	if a, err := netip.ParseAddr(subj); err == nil && e.virtual != nil && virtualip.Prefix.Contains(a) {
+		if act, ok := e.virtual.routes[a][0]; ok {
+			fmt.Fprintf(&b, "%s → %s\n", a, act)
+			b.WriteString(e.exitLine(act))
+			e.aliasInfo(&b, subj, now)
+		} else {
+			fmt.Fprintf(&b, "%s is an unused VirtualIp address\n", a)
+		}
+		return b.String(), nil
+	}
 	fmt.Fprintf(&b, "%s → %s\n", subj, d.Action)
 	if d.Rule != nil {
 		fmt.Fprintf(&b, "rule, line %d: %s\n", d.Rule.Line, d.Rule.Text)
@@ -452,8 +493,9 @@ func (e *Engine) Why(subject string, now time.Time) (string, error) {
 		}
 	}
 	b.WriteString(e.cfg.DeviceLines(subject, views))
+	hasAliases := e.aliasInfo(&b, subj, now)
 	if addr, err := netip.ParseAddr(subj); err == nil {
-		if !e.store.Known(addr) {
+		if !e.store.Known(addr) && !hasAliases {
 			b.WriteString("this address has not been seen in DNS answers\n")
 			return b.String(), nil
 		}
@@ -485,6 +527,14 @@ func (e *Engine) Why(subject string, now time.Time) (string, error) {
 		return b.String(), nil
 	}
 	addrs := e.store.AddrsOf(subj)
+	if e.virtual != nil {
+		e.virtual.pool.Each(func(a netip.Addr, l virtualip.Lease) {
+			if l.Names[0] == subj {
+				addrs = append(addrs, a)
+			}
+		})
+		slices.SortFunc(addrs, netip.Addr.Compare)
+	}
 	fmt.Fprintf(&b, "addresses for this name in memory: %d", len(addrs))
 	for i, a := range addrs {
 		if i == 8 {
@@ -537,6 +587,11 @@ func (e *Engine) Status(now time.Time) string {
 		}
 		fmt.Fprintf(&b, "exits: %s\n", strings.Join(parts, "; "))
 	}
+	if f := e.virtual; f != nil {
+		fmt.Fprintf(&b, "VirtualIp: %d active, %d rewritten, %d skipped, %d failed\n", f.pool.Len(), f.rewritten, f.skipped, f.failed)
+	} else if e.sink != nil {
+		b.WriteString("VirtualIp: off\n")
+	}
 	for _, l := range e.devs.Lists {
 		parts := make([]string, 0, len(l.Members))
 		for _, m := range l.Members {
@@ -578,6 +633,10 @@ func (e *Engine) State() ctl.State {
 		Claims: e.store.Total(), Stats: e.snapshot(), Exits: []ctl.ExitState{}, Recent: []ctl.Observation{}}
 	if e.sink != nil {
 		st.Mode = "route"
+	}
+	if e.virtual != nil {
+		st.VirtualIP = true
+		st.VirtualIPCount = e.virtual.pool.Len()
 	}
 	for _, x := range e.cfg.Exits {
 		st.Exits = append(st.Exits, ctl.ExitState{Name: x.Name, Via: e.exits[x.Name], Known: e.exits != nil})

@@ -39,6 +39,7 @@ type Router struct {
 	active map[string]string // exit → system name of the live interface; empty means none is live
 	// cleanup means a rebuild could not remove stale chains or sets: each reconcile retries.
 	cleanup bool
+	aliases map[netip.Addr]netip.Addr
 }
 
 func NewRouter(run InputRunner, lan string, source netip.Addr) *Router {
@@ -61,12 +62,27 @@ func (r *Router) Rebuild(cfg *rules.Config, sources map[rules.View][]netip.Addr,
 	defer r.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), buildTimeout)
 	defer cancel()
+	// After an unclean exit the old NAT jump may use a different LAN
+	// or source, or this run may have VirtualIp disabled.
+	if r.layout == nil {
+		removeNAT(ctx, r.run)
+	} else if r.layout.virtual && r.aliases == nil {
+		if err := removeNAT(ctx, r.run); err != nil {
+			return err
+		}
+	}
 	// Until the build succeeds there is no layout: Apply with the previous layout
 	// would put an address into another exit's set.
 	r.layout = nil
 	l, err := NewLayout(cfg, viewsOf(sources))
 	if err != nil {
 		return err
+	}
+	l.virtual = r.aliases != nil
+	if l.virtual {
+		if err := r.buildNAT(ctx); err != nil {
+			return err
+		}
 	}
 	if _, err := r.run.RunInput(ctx, l.setsScript(sources, entries), "ipset", "restore"); err != nil {
 		return err
@@ -332,6 +348,11 @@ func (r *Router) Reconcile(ctx context.Context) error {
 	if _, err := r.run.Run(ctx, "iptables", mangle(append([]string{"-C", "PREROUTING"}, args...)...)...); err != nil {
 		return ErrMissing
 	}
+	if r.layout.virtual {
+		if err := r.checkNAT(ctx); err != nil {
+			return err
+		}
+	}
 	if err := r.syncRoutes(ctx, r.layout); err != nil {
 		return err
 	}
@@ -345,7 +366,8 @@ func (r *Router) Reconcile(ctx context.Context) error {
 
 // Teardown removes everything trassa built for routing without knowing the layout:
 // by names and marks. Missing objects are not an error.
-func Teardown(ctx context.Context, run Runner) {
+func Teardown(ctx context.Context, run InputRunner) {
+	removeNAT(ctx, run)
 	out, _ := run.Run(ctx, "iptables", mangle("-S", "PREROUTING")...)
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)

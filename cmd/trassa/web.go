@@ -37,7 +37,11 @@ func cmdWeb(args []string, errw io.Writer) int {
 		Store: newStore(*dir, *rci),
 		Auth:  web.RouterAuth{Base: *rci, Fallback: authFallback(*listen)},
 		Daemon: func(cmd, arg string) (string, error) {
-			return ctl.Call(sockPath(), cmd, arg, 3*time.Second)
+			timeout := 3 * time.Second
+			if cmd == "virtualip" {
+				timeout = reloadTimeout
+			}
+			return ctl.Call(sockPath(), cmd, arg, timeout)
 		},
 		Tunnels: func(ctx context.Context, cfg *rules.Config) []exits.Tunnel {
 			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)

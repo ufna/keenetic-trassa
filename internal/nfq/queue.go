@@ -139,3 +139,13 @@ func (q *Queue) Close() error {
 	syscall.Sendto(q.fd, configCmd(q.num, cfgCmdUnbind, q.seq), 0, kernel)
 	return syscall.Close(q.fd)
 }
+
+// Replace accepts a packet with the supplied complete IP datagram.
+func (q *Queue) Replace(id uint32, packet []byte) error {
+	if len(packet) == 0 || len(packet) > copyRange {
+		return fmt.Errorf("nfq: invalid replacement size %d", len(packet))
+	}
+	hdr := attr(attrVerdictHdr, append(be32(verdictAccept), be32(id)...))
+	msg := message(msgVerdict, nlFRequest, 0, q.num, hdr, attr(attrPayload, packet))
+	return syscall.Sendto(q.fd, msg, 0, kernel)
+}

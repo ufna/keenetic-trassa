@@ -37,10 +37,12 @@ type Change struct {
 
 // Store is not safe for concurrent use: the caller serializes access.
 type Store struct {
-	cfg    *rules.Config
-	views  []rules.View // tracked views: views[0] is 0, a device in no list; then device views ascending
-	minTTL time.Duration
-	byAddr map[netip.Addr][]Claim
+	cfg              *rules.Config
+	views            []rules.View // tracked views: views[0] is 0, a device in no list; then device views ascending
+	minTTL           time.Duration
+	reserved         netip.Prefix
+	rememberDefaults bool
+	byAddr           map[netip.Addr][]Claim
 
 	total   int    // claims in total, across all addresses
 	limit   int    // cap on total; 0 means no cap
@@ -63,6 +65,38 @@ func New(cfg *rules.Config, minTTL time.Duration) *Store {
 	return &Store{cfg: cfg, views: []rules.View{0}, minTTL: minTTL, byAddr: map[netip.Addr][]Claim{}}
 }
 
+// RememberDefaults lets the conflict detector see an earlier DNS answer even
+// when the default route left its address unmarked.
+func (s *Store) RememberDefaults(reserved netip.Prefix) {
+	s.rememberDefaults = true
+	s.reserved = reserved
+}
+
+// ForVirtualIP builds a replacement without mutating the live store. This
+// makes a failed change reversible, including the default-only observations.
+func (s *Store) ForVirtualIP(cfg *rules.Config, reserved netip.Prefix) *Store {
+	next := New(cfg, s.minTTL)
+	next.views = s.views
+	next.limit, next.perAddr, next.dropped = s.limit, s.perAddr, s.dropped
+	if reserved.IsValid() {
+		next.RememberDefaults(reserved)
+	}
+	for addr, cs := range s.byAddr {
+		if reserved.Contains(addr) {
+			continue
+		}
+		for _, c := range cs {
+			d, ok := next.decide(c.Names)
+			if ok {
+				d.Expires = c.Expires
+				next.byAddr[addr] = append(next.byAddr[addr], d)
+				next.total++
+			}
+		}
+	}
+	return next
+}
+
 // Views returns the tracked device views, ascending, without the view of devices in no list.
 func (s *Store) Views() []rules.View { return append([]rules.View(nil), s.views[1:]...) }
 
@@ -81,10 +115,14 @@ func (s *Store) position(v rules.View) (int, bool) {
 // device of that view may join later.
 func (s *Store) decide(names []string) (c Claim, ok bool) {
 	any := s.cfg.MatchChainAny(names)
+	index := int32(any.Index)
 	if any.Rule == nil {
-		return Claim{}, false
+		if !s.rememberDefaults || len(names) == 0 {
+			return Claim{}, false
+		}
+		index = -1
 	}
-	c = Claim{Names: names, any: int32(any.Index), dec: make([]int32, len(s.views))}
+	c = Claim{Names: names, any: index, dec: make([]int32, len(s.views))}
 	for i, v := range s.views {
 		c.dec[i] = s.decideFor(v, names, c.any)
 	}
@@ -96,6 +134,10 @@ func (s *Store) decide(names []string) (c Claim, ok bool) {
 // ignored, and notes whether any of them is strict.
 func (c *Claim) setRank(cfg *rules.Config) {
 	c.rank = c.any
+	if c.any < 0 {
+		c.rank = 1 << 30
+		return
+	}
 	c.strict = cfg.Rules[c.any].Action.Strict
 	for _, d := range c.dec {
 		if d < 0 {
@@ -121,7 +163,10 @@ func (c *Claim) worse(o *Claim) bool {
 // first rule matching the first name that matches at all. When that rule applies to v and is above
 // v's "*" rule, it is v's decision too, and the rules need no second scan.
 func (s *Store) decideFor(v rules.View, names []string, any int32) int32 {
-	if any >= 0 && s.cfg.Rules[any].AppliesTo(v) && int(any) < s.cfg.CatchAll(v) {
+	if any < 0 {
+		return -1
+	}
+	if s.cfg.Rules[any].AppliesTo(v) && int(any) < s.cfg.CatchAll(v) {
 		return any
 	}
 	// A "*" decision is not kept: the end of the view's chain gives every address the same, and its
@@ -173,7 +218,7 @@ func (s *Store) AddrsOf(name string) []netip.Addr {
 func (s *Store) Untracked(addr netip.Addr) []Claim {
 	var out []Claim
 	for _, c := range s.byAddr[addr] {
-		if slices.Contains(c.dec, c.any) {
+		if c.any < 0 || slices.Contains(c.dec, c.any) {
 			continue
 		}
 		c.Index, c.Action = int(c.any), s.cfg.Rules[c.any].Action
@@ -184,6 +229,17 @@ func (s *Store) Untracked(addr netip.Addr) []Claim {
 
 // Known reports whether any DNS answer claimed the address, for any device.
 func (s *Store) Known(addr netip.Addr) bool { return len(s.byAddr[addr]) > 0 }
+
+// SharedWithOther reports whether another question still needs this address.
+// A CNAME change on the same name alone is not a shared-address conflict.
+func (s *Store) SharedWithOther(addr netip.Addr, name string) bool {
+	for _, c := range s.byAddr[addr] {
+		if c.Names[0] != name {
+			return true
+		}
+	}
+	return false
+}
 
 // EffectiveFor returns the action with which the address belongs in view v's dynamic set, or nil.
 func (s *Store) EffectiveFor(v rules.View, addr netip.Addr) *rules.Action {
@@ -264,7 +320,7 @@ func (s *Store) Observe(now time.Time, names []string, addrs []netip.Addr, ttl t
 	c.Expires = now.Add(ttl)
 	var out []Change
 	for _, a := range addrs {
-		if !usable(a) {
+		if !usable(a) || s.reserved.Contains(a) {
 			continue
 		}
 		old := s.effectiveAll(a)
@@ -433,7 +489,9 @@ func (s *Store) add(a netip.Addr, c Claim) {
 		cs[worst] = c
 		return
 	}
-	if s.limit > 0 && s.total >= s.limit {
+	// Default-only observations help find conflicts. Keep room for
+	// explicit routes and restrictions even after a flood of other names.
+	if s.limit > 0 && (s.total >= s.limit || c.any < 0 && s.total >= s.limit/2) {
 		s.dropped++
 		return
 	}
@@ -539,7 +597,7 @@ func (s *Store) Load(r io.Reader, now time.Time) int {
 			continue
 		}
 		a, err := netip.ParseAddr(v.Addr)
-		if err != nil || !usable(a) {
+		if err != nil || !usable(a) || s.reserved.Contains(a) {
 			continue
 		}
 		expires := time.Unix(v.Expires, 0)

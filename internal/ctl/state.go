@@ -55,12 +55,15 @@ type Answers struct {
 
 // State is the daemon state for the web page (the state command).
 type State struct {
-	Mode    string        `json:"mode"` // observe or route
-	Started time.Time     `json:"started"`
-	Rules   int           `json:"rules"`
-	Addrs   int           `json:"addrs"`  // addresses in memory
-	Claims  int           `json:"claims"` // claims
-	Stats   Stats         `json:"stats"`
-	Exits   []ExitState   `json:"exits"`
-	Recent  []Observation `json:"recent"` // newest first
+	VirtualIP      bool          `json:"virtualIp"` // actually enabled in the routing engine
+	VirtualIPCount int           `json:"virtualIpCount"`
+	VirtualIPError string        `json:"virtualIpError,omitempty"`
+	Mode           string        `json:"mode"` // observe or route
+	Started        time.Time     `json:"started"`
+	Rules          int           `json:"rules"`
+	Addrs          int           `json:"addrs"`  // addresses in memory
+	Claims         int           `json:"claims"` // claims
+	Stats          Stats         `json:"stats"`
+	Exits          []ExitState   `json:"exits"`
+	Recent         []Observation `json:"recent"` // newest first
 }

@@ -109,34 +109,46 @@ func Parse(b []byte) (*Message, error) {
 // client may connect to for the owner name without asking for A records. A malformed record
 // yields no hints and does not spoil the rest of the answer.
 func parseHints(b []byte, start, end int) []netip.Addr {
-	if end-start < 3 {
-		return nil
-	}
-	_, off, err := readName(b, start+2) // target name
-	if err != nil || off > end {
-		return nil
-	}
 	var hints []netip.Addr
+	if !walkHints(b, start, end, false, func(i int) {
+		hints = append(hints, netip.AddrFrom4([4]byte(b[i:i+4])))
+	}) {
+		return nil
+	}
+	return hints
+}
+
+// Editing requires ordered, unique keys. Passive observation also accepts older replies.
+func walkHints(b []byte, start, end int, strict bool, visit func(int)) bool {
+	if end-start < 3 {
+		return false
+	}
+	_, off, err := readName(b, start+2)
+	if err != nil || off > end {
+		return false
+	}
+	last := -1
 	for off < end {
 		if off+4 > end {
-			return nil
+			return false
 		}
-		key, l := binary.BigEndian.Uint16(b[off:]), int(binary.BigEndian.Uint16(b[off+2:]))
+		key, l := int(binary.BigEndian.Uint16(b[off:])), int(binary.BigEndian.Uint16(b[off+2:]))
 		off += 4
-		if off+l > end {
-			return nil
+		if off+l > end || strict && key <= last {
+			return false
 		}
+		last = key
 		if key == 4 {
-			if l%4 != 0 {
-				return nil
+			if strict && l == 0 || l%4 != 0 {
+				return false
 			}
 			for i := off; i < off+l; i += 4 {
-				hints = append(hints, netip.AddrFrom4([4]byte(b[i:i+4])))
+				visit(i)
 			}
 		}
 		off += l
 	}
-	return hints
+	return true
 }
 
 // readName reads a name, following compression. It returns the lowercased name and the offset after it.

@@ -175,6 +175,9 @@ func demo(rulesPath string, off bool, delay time.Duration) (http.Handler, error)
 		Store: st,
 		Auth:  demoAuth{},
 		Daemon: func(cmd, arg string) (string, error) {
+			if cmd == "virtualip" {
+				return "", nil
+			}
 			if cmd == "stop" {
 				return "trassa is stopping\n", nil
 			}
@@ -188,7 +191,12 @@ func demo(rulesPath string, off bool, delay time.Duration) (http.Handler, error)
 				return string(b), nil
 			}
 			if cmd == "state" && !st.Disabled() {
-				b, _ := json.Marshal(state)
+				snapshot := state
+				snapshot.VirtualIP, _ = st.VirtualIP()
+				if snapshot.VirtualIP {
+					snapshot.VirtualIPCount = 3
+				}
+				b, _ := json.Marshal(snapshot)
 				return string(b), nil
 			}
 			if cmd == "why" && !st.Disabled() {

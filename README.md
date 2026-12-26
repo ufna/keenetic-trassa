@@ -74,8 +74,8 @@ the router under Entware.
   </tr>
 </table>
 
-It stays out of the way: traffic that matches no rule gets no mark at all, the switch in the
-page's header turns trassa off, and if the daemon stops, the router routes as it did without it.
+With `default direct`, unmatched traffic to real addresses gets no mark. The switch in the page's header
+turns trassa off and restores the router's own routing.
 
 ## How it works
 
@@ -83,19 +83,20 @@ page's header turns trassa off, and if the daemon stops, the router routes as it
 DNS answer to a client ──► kernel queue ──► trassa: name → first matching rule → exit
                                               │
                                               ├─► address sets in the kernel (ipset)
-                                              └─► the answer is released unchanged
+                                              └─► VirtualIp on a conflict, original answer otherwise
 
 packet from a client ──► mark by address set ──► routing table of the exit ──► tunnel or ISP
 ```
 
 - trassa watches the DNS answers the router's DNS proxy sends to the home network. It never
-  changes them and never asks DNS anything itself.
+  issues DNS queries. [VirtualIp](#virtualip) can edit an answer in routing mode.
 - When an answer matches a rule, its addresses go into the address set of the rule's exit.
   From then on the kernel routes new connections to those addresses without trassa.
+- trassa remembers each domain and IP address pair for the DNS TTL, with a minimum of 15 minutes
+  and a maximum of 24 hours. A later answer for the same pair can extend the expiry.
 - An exit is a list of WireGuard tunnels configured in the firmware; the first live one is
   used. When it goes down, the next one takes over.
-- Traffic that matches no rule (with `default direct`) gets no mark at all: the router routes
-  it exactly as without trassa.
+- With `default direct`, unmatched traffic to real addresses gets no mark.
 
 ## Routers
 
@@ -199,7 +200,7 @@ to the log, but changes no routes. Check that the decisions look right, then swi
 ssh root@192.168.1.1
 trassa status                         # what trassa sees: DNS answers, rules, devices
 trassa why www.youtube.com            # which rule matched and where the traffic goes
-echo -route > /opt/etc/trassa/args    # routing mode for the whole home network
+printf '\n-route\n' >> /opt/etc/trassa/args   # keep existing options
 sh /opt/etc/init.d/S99trassa restart
 ```
 
@@ -211,6 +212,50 @@ If the firmware's own domain routing is configured (DNS-based routes for a domai
 marks packets before trassa does and wins. Disable those routes in the firmware for trassa to
 take over. The same goes for a device assigned to a firmware connection policy: its packets are
 already marked, so trassa neither routes nor blocks them.
+
+### VirtualIp
+
+**VirtualIp is on by default in routing mode**, including after an upgrade. It lets two
+sites sharing a CDN address use different exits. The **VirtualIp** switch below the rules
+editor shows the number of active virtual addresses. Changes take effect immediately
+and survive restarts. They leave the editor and its version history alone.
+
+In observe mode or while trassa is off, the switch saves the preference for the next time
+trassa routes. Observe mode always leaves DNS replies unchanged. The page stores the
+preference in `/opt/etc/trassa/args`. For manual configuration, `-virtualip=false` turns
+the feature off. Removing that option restores the default.
+
+VirtualIp reserves **198.18.0.0/15**. Turn it off if your LAN, VPN or static routes use
+that range, or if firmware policies mark your clients' traffic before trassa. At startup,
+if the range overlaps a local interface, the journal cannot be opened, or VirtualIp rules
+cannot be installed, trassa tries ordinary routing and the page shows a warning.
+
+The first name keeps the real address. When a later name needs a different exit, trassa
+substitutes a virtual IPv4 address for the conflicting records in the DNS reply to the
+client. The kernel selects the exit for that address and device, then DNAT restores the
+real destination. Both TCP and UDP use this path. No application proxy is involved.
+
+- With `default direct` and `!*.ru -> vpn`, a query for `www.example.ru` stays direct even
+  if its CNAME ends in `.net`. In this mode, ordinary rules made entirely of exclusions
+  apply to the queried name. Explicit CNAME rules, `strict` and `none` still apply.
+- trassa uses the real address for subnet precedence. It skips new splits involving
+  `strict` or `none` in any active device view. It checks existing virtual addresses again
+  when device lists, rules or restrictions on the real address change.
+- Only UDP DNS replies from the router are eligible. trassa handles CNAME chains, multiple
+  A records and IPv4 hints in HTTPS and SVCB answers. It leaves replies with DNSSEC flags
+  (AD, CD or DO), signatures, unsupported records or incomplete data unchanged. The usual
+  shared-address rules then apply. IPv6 destinations, encrypted DNS and DNS over TCP
+  remain outside this feature.
+- The limit is 1024 active mappings. New mappings and renewals are synced to disk before
+  use, which can add DNS latency on slow storage. A cached hit normally needs no write.
+  Lifetimes cover the advertised TTL, with a minimum of 15 minutes and a maximum of
+  24 hours. Longer TTLs, a full pool or failed installation leave the original reply intact.
+- Check `trassa status` for the counters and `trassa why www.example.ru` or
+  `trassa why 198.18.0.1` for the mapping and exits. A restart restores live mappings from
+  disk. Keep the journal while clients may have cached virtual addresses.
+- After disabling VirtualIp or uninstalling trassa, flush the
+  clients' DNS caches and restart applications that keep their own cache. Virtual addresses
+  only work while the corresponding DNAT rules are installed.
 
 ## Rules
 
@@ -248,9 +293,9 @@ test yandex.ru = direct
 
 - `direct` is the ISP, i.e. the router's normal routing. It is always available.
 - Without `strict`, traffic of a rule whose tunnels are all down goes direct.
-- Routing works on addresses, and sites of different rules may share one (a CDN such as
-  Cloudflare). Such an address goes where the earlier of those rules sends it, with one exception:
-  a `strict` rule wins over the rules that may go through the ISP (`direct`, or a tunnel without
+- When VirtualIp is off or cannot separate two sites on the same address, the earlier
+  matching rule usually determines the exit for both sites. There is one exception.
+  A `strict` rule wins over the rules that may go through the ISP (`direct`, or a tunnel without
   `strict`) wherever it stands, so a `.ru` site on the same address cannot take a strict site out
   of the tunnel. While that lasts, the other sites on the address go through the strict rule's
   exit too. A private address and a subnet written in the rules keep the order.
@@ -259,7 +304,8 @@ test yandex.ru = direct
   except them; other devices skip it. `default` and `test` are about devices in no list.
 - trassa looks devices up in the router's device list every 30 seconds and follows their
   addresses; give listed devices a permanent address in the router's DHCP settings. A device's
-  rules use every DNS answer on the network, not only the device's own.
+  rules normally use every DNS answer on the network. With VirtualIp and `-source` only the
+  selected client's answers affect routing.
 - `segment "<name>"` in a device list stands for every device the router lists in that network
   segment, by the segment's name in the web interface ("Work network"), its short name (`Guest`)
   or its interface (`Bridge1`), regardless of case. A device joins the list within 30 seconds of
@@ -279,7 +325,7 @@ test yandex.ru = direct
   memory, and a blocked site that shares an address with an earlier rule's site is not, so put
   `none` rules above the rules whose sites may share their addresses. A name never blocks a
   private address (the home network, a NAS, a network behind a tunnel); a subnet written in the
-  rules does. DNS answers are not changed. `default none` blocks everything except the rules'
+  rules does. Blocking itself leaves DNS answers unchanged. `default none` blocks everything except the rules'
   sites and the home network.
 - Blocking and routing work only while trassa routes: not in observe mode, not while it is turned
   off or restarting.
@@ -304,6 +350,7 @@ answers opens a window that puts together a rule for it: the name or one of its 
 the exit, all devices or only (or all but) a device list, strict; the rule goes to the end of the
 editor and takes effect once saved. The page listens on the home network only.
 
+Use [VirtualIp](#virtualip) below the editor to control how shared addresses are routed.
 The switch in the header turns trassa off and on. Off, the daemon stops and removes its routes,
 and the router routes all traffic as without trassa; trassa stays off after a reboot until it is
 switched on again. The page itself keeps working, and the rules can still be edited.
@@ -320,7 +367,7 @@ trassa rollback [-y] [-dir directory]         undo the last rules change (run ag
 trassa disable [-dir directory]               turn trassa off: stop the daemon, keep it off after a reboot
 trassa enable [-dir directory]                turn trassa on again
 trassa run [-rules file] [-only address]      run the daemon in observe mode
-trassa run -route [-source address]           run the daemon in routing mode
+trassa run -route [-source address] [-virtualip=false] run in routing mode with VirtualIp on by default
 trassa web [-listen address] [-dir directory] web page for editing the rules
 trassa cleanup                                remove the DNS tap and routing rules
 trassa version                                the version of this program
@@ -336,6 +383,7 @@ trassa version                                the version of this program
 | `/opt/etc/trassa/args`, `web.args` | daemon and web page options |
 | `/opt/etc/trassa/disabled` | present while trassa is turned off (the page's switch, `trassa disable`) |
 | `/opt/var/lib/trassa/state` | addresses learnt from DNS, kept across restarts (written every 30 minutes and on stop) |
+| `/opt/var/lib/trassa/state.virtualip` | VirtualIp journal with DNS names, real and virtual addresses, expiry times and allocator state |
 | `/opt/etc/init.d/S99trassa` | start at boot, supervision, stop |
 | `/opt/share/trassa/rules.conf` | the default rules for a first install (from a release package) |
 | `/opt/etc/ndm/netfilter.d/50-trassa.sh`, `/opt/etc/ndm/iflayerchanged.d/50-trassa.sh` | firmware hooks: rebuild after the firmware rewrites its tables, recheck tunnels when an interface changes |
@@ -344,7 +392,9 @@ trassa version                                the version of this program
 In the kernel trassa uses the `mangle` chains `TRASSA`, `TRASSA_DNS` and `TRASSA_V<n>` (one per
 combination of device lists in use), the queue 5353,
 address sets `trassa_*`, marks `0x5452xxxx`, routing rules with priorities 199–299 and routing
-tables 541–599. Nothing else in the firmware's tables is changed.
+tables 541–599. VirtualIp also uses the `nat` chain `TRASSA_VIRTUALIP` and 32 subchains
+`TRASSA_VIRTUALIP_0` through `TRASSA_VIRTUALIP_31`. Only new connections to virtual addresses
+with a trassa mark enter these DNAT chains.
 
 ## If something goes wrong
 
@@ -363,6 +413,12 @@ tables 541–599. Nothing else in the firmware's tables is changed.
   for t in iptables ip6tables; do
     while $t -w -t mangle -D POSTROUTING -j TRASSA_DNS 2>/dev/null; do :; done
     $t -w -t mangle -F TRASSA_DNS; $t -w -t mangle -X TRASSA_DNS
+  done
+  iptables -w -t nat -S PREROUTING 2>/dev/null | grep -- " -j TRASSA_VIRTUALIP$" | sed "s/^-A/-D/" | while read -r r; do iptables -w -t nat $r; done
+  iptables -w -t nat -F TRASSA_VIRTUALIP 2>/dev/null
+  iptables -w -t nat -X TRASSA_VIRTUALIP 2>/dev/null
+  for c in $(iptables-save -t nat 2>/dev/null | sed -n "s/^:\(TRASSA_VIRTUALIP_[0-9]*\) .*/\1/p"); do
+    iptables -w -t nat -F "$c"; iptables -w -t nat -X "$c"
   done
   iptables -w -t mangle -S PREROUTING | grep -- " -j TRASSA$" | sed "s/^-A/-D/" | while read -r r; do iptables -w -t mangle $r; done
   iptables -w -t mangle -F TRASSA
@@ -409,6 +465,13 @@ annotated tag `v<version>` on main: CI checks it, builds the files with `make di
 come from `tools/package.sh` in the layout of OpenWrt's `ipkg-build`, and the same commit gives the
 same files) and publishes them; the release notes are the tag's message after its first line,
 then the install instructions.
+
+For an extra Linux integration test run `tools/sharedip-lab.sh` on a development machine
+with network namespace support, iproute2, iptables, ipset, util-linux and the kernel modules
+listed in the script. It runs the daemon between isolated clients and test exits, checks
+TCP and UDP paths with both DNS orders, restarts with a cached address and simulates a
+firmware reset with a full pool. It also checks device rules, tunnel failure with `strict`
+and blocking with `none`. Its local timing includes the client and test servers.
 
 ## License
 

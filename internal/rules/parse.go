@@ -97,12 +97,13 @@ type Test struct {
 }
 
 type Config struct {
-	Exits       []Exit
-	Devices     []DeviceList
-	Default     Action
-	DefaultLine int
-	Rules       []Rule
-	Tests       []Test
+	questionNegations bool
+	Exits             []Exit
+	Devices           []DeviceList
+	Default           Action
+	DefaultLine       int
+	Rules             []Rule
+	Tests             []Test
 }
 
 func (c *Config) Exit(name string) (Exit, bool) {

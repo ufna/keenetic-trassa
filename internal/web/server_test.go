@@ -440,7 +440,7 @@ func TestDataNeedsSession(t *testing.T) {
 	for _, rq := range [][2]string{
 		{"GET", "/api/state"}, {"GET", "/api/rules"}, {"POST", "/api/check"}, {"POST", "/api/save"},
 		{"GET", "/api/history"}, {"GET", "/api/version?id=x"}, {"POST", "/api/rollback"}, {"POST", "/api/why"},
-		{"POST", "/api/power"}, {"GET", "/api/answers"},
+		{"POST", "/api/power"}, {"POST", "/api/virtualip"}, {"GET", "/api/answers"},
 	} {
 		if code, _, _ := e.do(rq[0], rq[1], map[string]string{}); code != 401 {
 			t.Errorf("%s %s not signed in: %d", rq[0], rq[1], code)
@@ -762,5 +762,65 @@ func TestAnswersFromABusyDaemon(t *testing.T) {
 	e.daemon = func(cmd, arg string) (string, error) { return "", fmt.Errorf("%w (test)", ctl.ErrNoReply) }
 	if code, _, _ := e.do("GET", "/api/answers?after=3", nil); code != 503 {
 		t.Errorf("busy daemon: %d", code)
+	}
+}
+
+func TestVirtualIPSetting(t *testing.T) {
+	e := newEnv(t)
+	e.login("secret")
+	calls := 0
+	var fail error
+	e.daemon = func(cmd, arg string) (string, error) {
+		switch cmd {
+		case "state":
+			return `{"mode":"route","virtualIp":true,"virtualIpCount":7}`, nil
+		case "virtualip":
+			calls++
+			if arg != "false" {
+				t.Errorf("want false, got %q", arg)
+			}
+			return "", fail
+		default:
+			t.Fatalf("unrelated command %q", cmd)
+			return "", nil
+		}
+	}
+	state := func() stateJSON {
+		_, b, _ := e.do("GET", "/api/state", nil)
+		return decode[stateJSON](t, b)
+	}
+	if s := state(); !s.VirtualIP || !s.Daemon.VirtualIP || s.Daemon.VirtualIPCount != 7 {
+		t.Fatalf("unexpected initial state %+v", s)
+	}
+	for _, bad := range []any{nil, "false", 0} {
+		if code, _, _ := e.do("POST", "/api/virtualip", map[string]any{"on": bad}); code != 400 {
+			t.Fatalf("invalid input %v: %d", bad, code)
+		}
+	}
+	post := func(on bool, want int) {
+		t.Helper()
+		if code, b, _ := e.do("POST", "/api/virtualip", map[string]bool{"on": on}); code != want {
+			t.Fatalf("change to %t: %d %s", on, code, b)
+		}
+	}
+	fail = errors.New("kernel rejected change")
+	post(false, 500)
+	if !state().VirtualIP {
+		t.Fatal("refusal changed persisted option")
+	}
+	fail = ctl.ErrNoDaemon
+	post(false, 200)
+	if s := state(); s.VirtualIP || !s.Enabled {
+		t.Fatal("wrong setting or affected power")
+	}
+	if err := e.srv.Store.Disable(); err != nil {
+		t.Fatal(err)
+	}
+	post(true, 200)
+	if s := state(); !s.VirtualIP || s.Enabled || calls != 2 {
+		t.Fatalf("offline switch: %+v, %d calls", s, calls)
+	}
+	if text, err := e.srv.Store.Current(); err != nil || text != rulesText {
+		t.Error("changed rules")
 	}
 }

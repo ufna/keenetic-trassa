@@ -123,3 +123,40 @@ func TestParseUDPNeverPanics(t *testing.T) {
 		}
 	}
 }
+
+func TestReplacePayloadChecksums(t *testing.T) {
+	for _, payload := range []string{"abcd", "abcde"} {
+		seg := udp(53, 50000, make([]byte, len(payload)))
+		for _, raw := range [][]byte{
+			v4("192.168.1.1", "192.168.1.20", 17, 7, seg),
+			v6("fd00::1", "fd00::20", 17, seg),
+		} {
+			u, err := ParseUDP(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := bytes.Clone(raw)
+			out := u.ReplacePayload(raw, []byte(payload))
+			if !bytes.Equal(raw, original) || len(out) != len(raw) || !bytes.HasSuffix(out, []byte(payload)) || u.ReplacePayload(raw, []byte("x")) != nil {
+				t.Fatal("unsafe payload edit")
+			}
+			pseudo := append(u.Src.AsSlice(), u.Dst.AsSlice()...)
+			if u.Src.Is6() {
+				pseudo = binary.BigEndian.AppendUint32(pseudo, uint32(len(seg)))
+				pseudo = append(pseudo, 0, 0, 0, 17)
+			} else {
+				pseudo = append(pseudo, 0, 17)
+				pseudo = binary.BigEndian.AppendUint16(pseudo, uint16(len(seg)))
+			}
+			check := append(pseudo, out[len(out)-len(seg):]...)
+			check = append(check, 0)
+			sum := 0
+			for i := 0; i+1 < len(check); i += 2 {
+				sum += int(binary.BigEndian.Uint16(check[i:]))
+			}
+			if sum%65535 != 0 {
+				t.Fatalf("invalid checksum over %x", check)
+			}
+		}
+	}
+}

@@ -24,7 +24,7 @@ Usage:
   trassa disable [-dir directory]               turn trassa off: stop the daemon, keep it off after a reboot
   trassa enable [-dir directory]                turn trassa on again
   trassa run [-rules file] [-only address]      run the daemon in observe mode
-  trassa run -route [-source address]           run the daemon in routing mode
+  trassa run -route [-source address] [-virtualip=false] run in routing mode with VirtualIp on by default
   trassa web [-listen address] [-dir directory] web page for editing the rules (192.168.1.1:8090)
   trassa cleanup                                remove the DNS tap and routing rules
   trassa version                                the version of this program

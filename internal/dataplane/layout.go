@@ -10,6 +10,7 @@ import (
 
 	"github.com/ufna/keenetic-trassa/internal/claims"
 	"github.com/ufna/keenetic-trassa/internal/rules"
+	"github.com/ufna/keenetic-trassa/internal/virtualip"
 )
 
 const (
@@ -78,6 +79,7 @@ type staticSet struct {
 
 // Layout is what must exist in the kernel for the given rules and device views.
 type Layout struct {
+	virtual bool
 	Slots   []Slot      // Slots[0] is direct; then two per exit: normal and strict
 	Static  []staticSet // one per rule with addresses, in rule order
 	Default Slot
@@ -328,6 +330,10 @@ func (l *Layout) marks(rule func(chain, format string, args ...any), chain strin
 	const fresh = "-m mark --mark 0x0 -m conntrack --ctstate NEW"
 	for _, s := range l.Slots {
 		rule(chain, fresh+" -m set --match-set %s dst -j MARK --set-mark %s", dynSet(v, s), s.Mark())
+	}
+	if l.virtual {
+		// Expired or unknown aliases must not follow a subnet or default.
+		rule(chain, fresh+" -d %s -j DROP", virtualip.Prefix)
 	}
 	end := l.ends[v]
 	for _, s := range l.Static {

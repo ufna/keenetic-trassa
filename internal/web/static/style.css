@@ -74,6 +74,11 @@ body.loading .wrap { visibility: hidden; }
 .panel h2 { margin: 0; font-size: 15px; font-weight: 600; display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .panel h2 small { font-weight: 400; color: var(--ink-soft); font-size: 13px; }
 
+.panel.virtualip { grid-template-columns: minmax(0, 1fr) auto; gap: 5px 12px; align-items: center; }
+.virtualip .note { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.virtualip .note:empty { display: none; }
+.virtualip .switch:disabled { opacity: .6; }
+
 .editor { display: grid; grid-template-columns: auto minmax(0, 1fr); border: 1px solid var(--rule); border-radius: var(--radius); background: var(--code-bg); overflow: hidden; height: 460px; }
 .editor:focus-within { border-color: var(--tunnel); }
 .gutter { font: 13px/1.6 var(--font-code); color: var(--ink-soft); text-align: right; padding: 10px 8px 30px 10px; user-select: none; overflow: hidden; border-right: 1px solid var(--rule); min-width: 3.2em; }

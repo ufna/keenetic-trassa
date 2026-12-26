@@ -66,18 +66,29 @@ func (c *Config) Explain(subject string) (string, error) {
 	return b.String(), nil
 }
 
+// WithQuestionNegations limits pure exclusions such as !*.ru to the queried
+// name. A CDN's CNAME must not turn a deliberately excluded name back into
+// a positive match. Explicit target rules and protective actions still apply.
+func (c Config) WithQuestionNegations(on bool) *Config {
+	c.questionNegations = on
+	return &c
+}
+
 // firstName finds the first rule matching the name among the rules applying to view v, or among
 // all rules if all is set.
 // A "*" rule is not matched like the others: it is where the rules end for the devices it applies
 // to, and what they get when nothing above it matches. firstName and MatchAddrFor stop at it and
 // report "no rule"; the callers then take DefaultFor.
-func (c *Config) firstName(v View, all bool, name string) Decision {
+func (c *Config) firstName(v View, all bool, name string, target bool) Decision {
 	limit := c.universalEnd()
 	if !all {
 		limit = c.CatchAll(v)
 	}
 	for i := 0; i < limit; i++ {
 		r := &c.Rules[i]
+		if target && c.questionNegations && len(r.Pos) == 0 && len(r.Neg) > 0 && !r.Action.Strict && r.Action.Exit != None {
+			continue
+		}
 		if !r.All && (all || r.AppliesTo(v)) && r.matchName(name) {
 			return Decision{Index: i, Rule: r, Action: r.Action}
 		}
@@ -119,7 +130,7 @@ func (c *Config) DefaultFor(v View) Decision {
 // MatchNameFor finds the first rule matching the name for a device whose lists are v.
 // The name must be normalized with NormalizeName.
 func (c *Config) MatchNameFor(v View, name string) Decision {
-	if d := c.firstName(v, false, name); d.Rule != nil {
+	if d := c.firstName(v, false, name, false); d.Rule != nil {
 		return d
 	}
 	return c.DefaultFor(v)
@@ -192,8 +203,8 @@ func (c *Config) MatchSubjectFor(v View, s string) (string, Decision, error) {
 func (c *Config) MatchSubject(s string) (string, Decision, error) { return c.MatchSubjectFor(0, s) }
 
 func (c *Config) matchChain(v View, all bool, names []string) Decision {
-	for _, n := range names {
-		if d := c.firstName(v, all, n); d.Rule != nil {
+	for i, n := range names {
+		if d := c.firstName(v, all, n, i > 0); d.Rule != nil {
 			return d
 		}
 	}

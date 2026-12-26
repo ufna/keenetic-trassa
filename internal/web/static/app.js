@@ -9,6 +9,8 @@
   var marks = {};           // line number → "err" or "wrn"
   var confirmAction = null; // what to run on the "Apply with warnings" button
   var enabled = null;       // trassa is turned on, from the last state; null until it arrives
+  var virtualIp = null, savingVirtualIp = false, virtualIpError = "";
+  var stateGeneration = 0;
   var startingUntil = 0;    // after turning on, "not running" means "starting" until this time
   var pollTimer = null;
   var answersTimer = null;
@@ -307,6 +309,7 @@
   function renderState(s) {
     var d = s.daemon, chips = $("chips"), banner = $("banner");
     chips.replaceChildren();
+    if (!savingVirtualIp) renderVirtualIp(s);
     if (s.enabled !== enabled) {
       enabled = s.enabled;
       renderPower();
@@ -620,21 +623,69 @@
   }
 
   /* ---- Turning trassa on and off ---- */
-  // showSwitch puts the switch in position on: true, false, or null while the state is unknown.
-  function showSwitch(on) {
-    var b = $("power");
+  function showSwitch(id, on) {
+    var b = $(id);
     b.setAttribute("aria-checked", on ? "true" : "false");
-    b.setAttribute("aria-label", on ? "trassa is turned on" : "trassa is turned off");
-    $("power-text").textContent = on === null ? "" : on ? "On" : "Off";
+    $(id + "-text").textContent = on === null ? "" : on ? "On" : "Off";
     b.disabled = on === null;
   }
 
-  function renderPower() { showSwitch(enabled); }
+  function renderVirtualIp(s) {
+    var d = s.daemon, status = $("virtualip-status"), count = $("virtualip-count");
+    if (virtualIp !== s.virtualIp) virtualIpError = "";
+    virtualIp = s.virtualIpError ? null : s.virtualIp;
+    showSwitch("virtualip", virtualIp);
+    var error = s.virtualIpError || virtualIpError;
+    var info = "";
+    count.textContent = "";
+    if (!s.enabled || !d) {
+      info = "This setting takes effect when trassa starts routing.";
+    } else if (d.mode === "observe") {
+      info = "Observe mode leaves DNS answers unchanged.";
+    } else if (d.virtualIp !== virtualIp) {
+      error = error || d.virtualIpError || "The running daemon has not applied this setting yet.";
+    } else if (virtualIp) {
+      count.textContent = d.virtualIpCount + " active";
+    } else {
+      info = "If a site stops loading, clear the device’s DNS cache.";
+    }
+    status.textContent = error || info;
+    status.classList.toggle("bad", !!error);
+  }
+
+  async function toggleVirtualIp() {
+    if (savingVirtualIp || virtualIp === null) return;
+    var want = !virtualIp, status = $("virtualip-status");
+    savingVirtualIp = true;
+    stateGeneration++;
+    showSwitch("virtualip", want);
+    $("virtualip").disabled = true;
+    $("virtualip-count").textContent = "";
+    status.classList.remove("bad");
+    status.textContent = "Applying…";
+    try {
+      var result = await api("POST", "/api/virtualip", { on: want });
+      virtualIp = result.virtualIp;
+      virtualIpError = "";
+      status.textContent = result.pending ? "Saved. Waiting for the daemon." : "";
+    } catch (e) {
+      virtualIpError = e.message;
+      status.textContent = virtualIpError;
+      status.classList.add("bad");
+    } finally {
+      stateGeneration++;
+      savingVirtualIp = false;
+      showSwitch("virtualip", virtualIp);
+      if (signedIn) loadState();
+    }
+  }
+
+  function renderPower() { showSwitch("power", enabled); }
 
   // power flips the switch at once and then asks the router; if the router refuses, it flips back.
   async function power() {
     var b = $("power"), want = !enabled;
-    showSwitch(want);
+    showSwitch("power", want);
     b.disabled = true;
     try {
       var r = await api("POST", "/api/power", { on: want });
@@ -651,7 +702,10 @@
 
   async function loadState() {
     try {
-      renderState(await api("GET", "/api/state"));
+      // An earlier poll may return after a settings change.
+      var generation = stateGeneration;
+      var state = await api("GET", "/api/state");
+      if (generation === stateGeneration) renderState(state);
     } catch (e) {
       if (e.status === undefined) { $("banner").textContent = e.message; $("banner").hidden = false; }
     }
@@ -742,6 +796,7 @@
   $("add").addEventListener("click", function (ev) { if (ev.target === $("add")) closeAdd(); });
   document.addEventListener("keydown", function (ev) { if (ev.key === "Escape" && !$("add").hidden) closeAdd(); });
   $("save").addEventListener("click", function () { save(false); });
+  $("virtualip").addEventListener("click", toggleVirtualIp);
   $("power").addEventListener("click", power);
   $("revert").addEventListener("click", function () {
     rulesEl.value = saved;

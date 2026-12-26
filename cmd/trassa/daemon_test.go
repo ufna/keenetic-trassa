@@ -17,6 +17,7 @@ import (
 	"github.com/ufna/keenetic-trassa/internal/exits"
 	"github.com/ufna/keenetic-trassa/internal/nfq"
 	"github.com/ufna/keenetic-trassa/internal/rules"
+	"github.com/ufna/keenetic-trassa/internal/virtualip"
 )
 
 func startDaemonStub(t *testing.T, rulesText string) (rulesPath string) {
@@ -29,7 +30,7 @@ func startDaemonStub(t *testing.T, rulesText string) (rulesPath string) {
 	eng := engine.New(cfg, nil, func(string, ...any) {}, time.Now())
 	sock := filepath.Join(t.TempDir(), "trassa.sock")
 	t.Setenv("TRASSA_SOCK", sock)
-	srv, err := ctl.Serve(sock, handler(eng, reloader(rulesPath, eng, nil), nil))
+	srv, err := ctl.Serve(sock, handler(eng, reloader(rulesPath, eng, nil), nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,10 +186,12 @@ func TestWatchStall(t *testing.T) {
 
 // fakeQueue returns preset packets and errors; when they run out, it reports "no packets".
 type fakeQueue struct {
-	script    []any // nfq.Packet or error
-	next      int
-	accepted  []uint32
-	acceptErr error
+	script     []any // nfq.Packet or error
+	next       int
+	accepted   []uint32
+	replaced   []string
+	acceptErr  error
+	replaceErr error
 }
 
 func (f *fakeQueue) Recv() (nfq.Packet, error) {
@@ -208,6 +211,11 @@ func (f *fakeQueue) Accept(id uint32) error {
 	return f.acceptErr
 }
 
+func (f *fakeQueue) Replace(id uint32, packet []byte) error {
+	f.replaced = append(f.replaced, string(packet))
+	return f.replaceErr
+}
+
 func (f *fakeQueue) drained() bool { return f.next >= len(f.script) }
 
 func quiet(string, ...any) {}
@@ -221,11 +229,12 @@ func TestPumpAlwaysReleasesPackets(t *testing.T) {
 		nfq.Packet{ID: 3, Payload: []byte("ok")},
 	}}
 	var handled, beats int
-	handle := func(raw []byte) {
+	handle := func(raw []byte) []byte {
 		handled++
 		if string(raw) == "boom" {
 			panic("parsing panicked")
 		}
+		return nil
 	}
 	if err := pump(q, handle, func() { beats++ }, q.drained, quiet); err != nil {
 		t.Fatalf("pump: %v", err)
@@ -245,7 +254,7 @@ func TestPumpGivesUpOnDeadQueue(t *testing.T) {
 		script = append(script, errors.New("socket closed"))
 	}
 	q := &fakeQueue{script: script}
-	err := pump(q, func([]byte) {}, func() {}, q.drained, quiet)
+	err := pump(q, func([]byte) []byte { return nil }, func() {}, q.drained, quiet)
 	if err == nil || q.next != maxQueueErrors {
 		t.Errorf("error %v after %d reads; expected an error after %d", err, q.next, maxQueueErrors)
 	}
@@ -258,7 +267,7 @@ func TestPumpGivesUpWhenVerdictsFail(t *testing.T) {
 		script = append(script, nfq.Packet{ID: uint32(i)})
 	}
 	q := &fakeQueue{script: script, acceptErr: errors.New("verdict not accepted")}
-	if err := pump(q, func([]byte) {}, func() {}, q.drained, quiet); err == nil || len(q.accepted) != maxQueueErrors {
+	if err := pump(q, func([]byte) []byte { return nil }, func() {}, q.drained, quiet); err == nil || len(q.accepted) != maxQueueErrors {
 		t.Errorf("error %v after %d verdicts; expected an error after %d", err, len(q.accepted), maxQueueErrors)
 	}
 }
@@ -270,7 +279,7 @@ func TestPumpErrorsMustBeConsecutive(t *testing.T) {
 		script = append(script, errors.New("rare failure"), nfq.Packet{ID: uint32(i)})
 	}
 	q := &fakeQueue{script: script}
-	if err := pump(q, func([]byte) {}, func() {}, q.drained, quiet); err != nil {
+	if err := pump(q, func([]byte) []byte { return nil }, func() {}, q.drained, quiet); err != nil {
 		t.Errorf("rare failures mixed with packets stopped the loop: %v", err)
 	}
 }
@@ -359,6 +368,7 @@ func TestRunRejectsBadRouteArguments(t *testing.T) {
 		args []string
 		msg  string
 	}{
+		{[]string{"run", "-rules", path, "-virtualip=bad"}, "trassa run"},
 		{[]string{"run", "-rules", path, "-source", "192.168.1.94"}, "-source"},
 		{[]string{"run", "-rules", path, "-route", "-source", "not-an-address"}, "-source"},
 		{[]string{"run", "-rules", path, "-route", "-source", "fdbd::1"}, "-source"},
@@ -407,7 +417,7 @@ func TestHandlerState(t *testing.T) {
 	path := write(t, map[string]string{"rules.conf": live})
 	cfg, _, _ := load(path, os.Stderr)
 	eng := engine.New(cfg, nil, func(string, ...any) {}, time.Now())
-	text, err := handler(eng, nil, nil)("state", "")
+	text, err := handler(eng, nil, nil, nil)("state", "")
 	var st ctl.State
 	if err != nil || json.Unmarshal([]byte(text), &st) != nil || st.Mode != "observe" || st.Rules != 1 {
 		t.Errorf("answer %q, error %v", text, err)
@@ -453,7 +463,7 @@ func TestHandlerStop(t *testing.T) {
 	cfg, _, _ := load(path, os.Stderr)
 	eng := engine.New(cfg, nil, func(string, ...any) {}, time.Now())
 	stopped := 0
-	if text, err := handler(eng, nil, func() { stopped++ })("stop", ""); err != nil || stopped != 1 || text == "" {
+	if text, err := handler(eng, nil, func() { stopped++ }, nil)("stop", ""); err != nil || stopped != 1 || text == "" {
 		t.Errorf("stop: %q, %v, stopped %d", text, err, stopped)
 	}
 }
@@ -462,11 +472,75 @@ func TestHandlerAnswers(t *testing.T) {
 	path := write(t, map[string]string{"rules.conf": live})
 	cfg, _, _ := load(path, os.Stderr)
 	eng := engine.New(cfg, nil, func(string, ...any) {}, time.Now())
-	text, err := handler(eng, nil, nil)("answers", "0")
+	text, err := handler(eng, nil, nil, nil)("answers", "0")
 	if err != nil || !strings.Contains(text, `"last":0`) || !strings.Contains(text, `"full":true`) {
 		t.Errorf("answers: %q, %v", text, err)
 	}
-	if _, err := handler(eng, nil, nil)("answers", "x"); err == nil {
+	if _, err := handler(eng, nil, nil, nil)("answers", "x"); err == nil {
 		t.Error("a malformed number must be an error")
+	}
+}
+
+func TestPumpReplacesOnlyEditedPackets(t *testing.T) {
+	q := &fakeQueue{script: []any{nfq.Packet{ID: 1}, nfq.Packet{ID: 2, Payload: []byte("original")}}}
+	err := pump(q, func(p []byte) []byte {
+		if p == nil {
+			return nil
+		}
+		return []byte("changed")
+	}, func() {}, q.drained, quiet)
+	if err != nil || len(q.accepted) != 1 || q.accepted[0] != 1 || len(q.replaced) != 1 || q.replaced[0] != "changed" {
+		t.Fatalf("queue: %+v, %v", q, err)
+	}
+}
+
+func TestReleaseOnReplaceError(t *testing.T) {
+	q := &fakeQueue{script: []any{nfq.Packet{ID: 91}}, replaceErr: errors.New("verdict too big")}
+	err := pump(q, func([]byte) []byte { return []byte("changed") }, func() {}, q.drained, quiet)
+	if err != nil || len(q.accepted) != 1 || q.accepted[0] != 91 {
+		t.Fatalf("queue: %+v, %v", q, err)
+	}
+}
+
+// A router may support the usual routing rules but lack the DNAT module.
+type noNAT struct {
+	brokenSink
+	virtual bool
+}
+
+func (s *noNAT) ConfigureAliases(a map[netip.Addr]netip.Addr) { s.virtual = a != nil }
+func (s *noNAT) SetAliases(map[netip.Addr]netip.Addr) error   { return errors.New("no NAT") }
+func (s *noNAT) Rebuild(*rules.Config, map[rules.View][]netip.Addr, []claims.Entry) error {
+	if s.virtual {
+		return errors.New("no NAT")
+	}
+	return nil
+}
+func TestVirtualIPFallback(t *testing.T) {
+	path := write(t, map[string]string{"rules.conf": live})
+	cfg, _, _ := load(path, os.Stderr)
+	sink := &noNAT{}
+	eng := engine.New(cfg, sink, quiet, time.Now())
+	control := &virtualIPControl{eng: eng, statePath: filepath.Join(t.TempDir(), "state")}
+	if err := eng.SetVirtualIP(&virtualip.Pool{}, netip.Addr{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.resync(); err != nil {
+		t.Fatal(err)
+	}
+	call := handler(eng, nil, nil, control)
+	data, err := call("state", "")
+	var st ctl.State
+	if err != nil || json.Unmarshal([]byte(data), &st) != nil || st.Mode != "route" || st.VirtualIP || !strings.Contains(st.VirtualIPError, "no NAT") || eng.NeedsResync() {
+		t.Fatalf("invalid fallback: %s (%v)", data, err)
+	}
+	if _, err := call("virtualip", "false"); err != nil || control.state().VirtualIPError != "" {
+		t.Fatal("did not clear warning")
+	}
+	if _, err := call("virtualip", "bad"); err == nil {
+		t.Fatal("invalid setting accepted")
+	}
+	if _, err := call("virtualip", "true"); err == nil || eng.VirtualIPEnabled() || eng.NeedsResync() {
+		t.Fatal("did not recover from failed activation")
 	}
 }

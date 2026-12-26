@@ -645,3 +645,17 @@ func TestCatchAllDecisionsAreNotStored(t *testing.T) {
 		t.Errorf("a home-network address in the TV's set: %s", got)
 	}
 }
+
+func TestRememberDefaultsReservesSpace(t *testing.T) {
+	s := New(config(t, src), time.Minute)
+	s.RememberDefaults(netip.MustParsePrefix("198.18.0.0/15"))
+	s.SetLimits(2, 2)
+	s.Observe(t0, []string{"a.example"}, []netip.Addr{ip1, ip2}, time.Minute)
+	if !s.Known(ip1) || s.Known(ip2) || s.Effective(ip1) != nil || len(s.Entries()) != 0 || len(s.Untracked(ip1)) != 0 {
+		t.Fatal("default affected a route or exhausted store")
+	}
+	s.Observe(t0, []string{"video.example"}, []netip.Addr{ip2}, time.Minute)
+	if a := s.Effective(ip2); a == nil || !a.Strict {
+		t.Fatal("strict claim dropped")
+	}
+}

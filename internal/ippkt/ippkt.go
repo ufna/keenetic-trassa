@@ -71,3 +71,53 @@ func ParseUDP(b []byte) (UDP, error) {
 	u.Payload = seg[8:ulen]
 	return u, nil
 }
+
+// ReplacePayload returns a complete packet for an NFQUEUE verdict. The payload
+// is the same size, so the IP header (including its checksum) stays intact.
+// Recompute the UDP checksum even with transmit checksum offload.
+func (u UDP) ReplacePayload(raw, payload []byte) []byte {
+	if len(payload) != len(u.Payload) || len(raw) < 28+len(payload) {
+		return nil
+	}
+	start := 40
+	pseudo := 8
+	if u.Src.Is4() {
+		start = int(raw[0]&15) * 4
+		pseudo = 12
+		if start < 20 || int(binary.BigEndian.Uint16(raw[2:])) != len(raw) {
+			return nil
+		}
+	} else if len(raw) < 48 || 40+int(binary.BigEndian.Uint16(raw[4:])) != len(raw) {
+		return nil
+	}
+	if start+8+len(payload) != len(raw) {
+		return nil
+	}
+	out := append([]byte(nil), raw...)
+	seg := out[start:]
+	copy(seg[8:], payload)
+	seg[6], seg[7] = 0, 0
+	sum := uint32(protoUDP + len(seg))
+	end := 40
+	if u.Src.Is4() {
+		end = 20
+	}
+	for _, p := range [][]byte{raw[pseudo:end], seg} {
+		for len(p) >= 2 {
+			sum += uint32(binary.BigEndian.Uint16(p))
+			p = p[2:]
+		}
+		if len(p) > 0 {
+			sum += uint32(p[0]) << 8
+		}
+	}
+	for sum > 65535 {
+		sum = (sum & 65535) + (sum >> 16)
+	}
+	check := ^uint16(sum)
+	if check == 0 {
+		check = 65535
+	}
+	binary.BigEndian.PutUint16(seg[6:], check)
+	return out
+}

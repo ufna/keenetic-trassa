@@ -56,16 +56,24 @@ func toResult(res store.Result) resultJSON {
 }
 
 type stateJSON struct {
-	Daemon      *ctl.State     `json:"daemon"`      // nil means the daemon is not answering
-	DaemonState string         `json:"daemonState"` // running, not-running, no-reply or error
-	DaemonError string         `json:"daemonError,omitempty"`
-	Enabled     bool           `json:"enabled"` // false: trassa is turned off and the daemon is not started
-	Tunnels     []exits.Tunnel `json:"tunnels"`
-	Now         time.Time      `json:"now"`
+	VirtualIP      bool           `json:"virtualIp"`
+	VirtualIPError string         `json:"virtualIpError,omitempty"`
+	Daemon         *ctl.State     `json:"daemon"`      // nil means the daemon is not answering
+	DaemonState    string         `json:"daemonState"` // running, not-running, no-reply or error
+	DaemonError    string         `json:"daemonError,omitempty"`
+	Enabled        bool           `json:"enabled"` // false: trassa is turned off and the daemon is not started
+	Tunnels        []exits.Tunnel `json:"tunnels"`
+	Now            time.Time      `json:"now"`
 }
 
 func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 	out := stateJSON{Tunnels: []exits.Tunnel{}, Now: s.now(), Enabled: !s.Store.Disabled()}
+	on, err := s.Store.VirtualIP()
+	if err != nil {
+		out.VirtualIPError = err.Error()
+	} else {
+		out.VirtualIP = on
+	}
 	text, err := s.Daemon("state", "")
 	if err == nil {
 		var st ctl.State
@@ -291,4 +299,43 @@ func (s *Server) power(w http.ResponseWriter, r *http.Request) {
 		msg = "trassa is turned off, but the daemon did not confirm the stop: " + err.Error()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "message": msg})
+}
+
+// virtualIP also accepts changes when the daemon is stopped or observing.
+// The saved option takes effect the next time it routes.
+func (s *Server) virtualIP(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		On *bool `json:"on"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if in.On == nil {
+		writeError(w, http.StatusBadRequest, "on must be true or false")
+		return
+	}
+	on := *in.On
+	pending := false
+	err := s.Store.SetVirtualIP(on, func() error {
+		if s.Store.Disabled() {
+			return nil
+		}
+		_, err := s.Daemon("virtualip", strconv.FormatBool(on))
+		switch {
+		case errors.Is(err, ctl.ErrNoDaemon):
+			return nil
+		case errors.Is(err, ctl.ErrNoReply):
+			// The request may still complete. Do not roll back a pending change.
+			pending = true
+			return nil
+		default:
+			return err
+		}
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Cannot change VirtualIp. "+err.Error())
+		return
+	}
+	s.logf("VirtualIp set to %t from the page (%s)", on, clientIP(r))
+	writeJSON(w, http.StatusOK, map[string]bool{"virtualIp": on, "pending": pending})
 }

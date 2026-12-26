@@ -323,6 +323,12 @@ cmd_trassa_off() {
         $t -w -t mangle -F TRASSA_DNS 2>/dev/null
         $t -w -t mangle -X TRASSA_DNS 2>/dev/null
       done
+      iptables -w -t nat -S PREROUTING 2>/dev/null | grep -- " -j TRASSA_VIRTUALIP$" | sed "s/^-A/-D/" | while read -r r; do iptables -w -t nat $r; done
+      iptables -w -t nat -F TRASSA_VIRTUALIP 2>/dev/null
+      iptables -w -t nat -X TRASSA_VIRTUALIP 2>/dev/null
+      for c in $(iptables-save -t nat 2>/dev/null | sed -n "s/^:\(TRASSA_VIRTUALIP_[0-9]*\) .*/\1/p"); do
+        iptables -w -t nat -F "$c"; iptables -w -t nat -X "$c"
+      done
       iptables -w -t mangle -S PREROUTING | grep -- " -j TRASSA$" | sed "s/^-A/-D/" | while read -r r; do iptables -w -t mangle $r; done
       iptables -w -t mangle -F TRASSA 2>/dev/null
       for c in $(iptables-save -t mangle 2>/dev/null | sed -n "s/^:\(TRASSA_V[0-9]*\) .*/\1/p"); do

@@ -15,7 +15,7 @@
 <div class="wrap">
   <header class="top">
     <div class="brand"><h1>trassa</h1><span>flexible routing</span></div>
-    <button class="switch" id="power" type="button" role="switch" aria-checked="false" aria-label="trassa is turned on" disabled>
+    <button class="switch" id="power" type="button" role="switch" aria-checked="false" aria-label="trassa" disabled>
       <span class="track" aria-hidden="true"><span class="knob"></span></span>
       <span class="switch-text" id="power-text"></span>
     </button>
@@ -48,6 +48,16 @@
           <button class="btn" type="button" id="revert">Discard edit</button>
           <span class="status-line" id="status" aria-live="polite"></span>
         </div>
+      </section>
+
+      <section class="panel virtualip" aria-labelledby="h-virtualip">
+        <h2 id="h-virtualip">VirtualIp <small id="virtualip-count"></small></h2>
+        <button class="switch" id="virtualip" type="button" role="switch" aria-checked="false" aria-label="VirtualIp" aria-describedby="virtualip-help virtualip-status" disabled>
+          <span class="track" aria-hidden="true"><span class="knob"></span></span>
+          <span class="switch-text" id="virtualip-text"></span>
+        </button>
+        <p class="note" id="virtualip-help">Route sites that share an IPv4 address through different exits. Uses 198.18.0.0/15 for virtual addresses.</p>
+        <p class="note" id="virtualip-status" aria-live="polite"></p>
       </section>
 
       <section class="panel" aria-labelledby="h-history">
