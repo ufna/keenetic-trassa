@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      ticket:
+        description: Internal build request from Builds (leave empty for an authorized release)
+        type: string
+        required: false
+        default: ''
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  release-access:
+    if: ${{ inputs.ticket == '' }}
+    runs-on: hgdev-build
+    steps:
+      - name: Require an approved revision and platform runner
+        env:
+          APPROVED: ${{ vars.HGCI_RELEASE_SHA == github.sha && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+        run: |
+          test "$APPROVED" = true || { echo 'Platform jobs are disabled for this revision.'; exit 1; }
+  isolated-check:
+    name: Build and verify only (no deployment)
+    if: ${{ inputs.ticket != '' }}
+    runs-on: hgdev-build
+    timeout-minutes: 50
+    steps:
+      - name: Build and verify the requested revision
+        env:
+          TICKET: ${{ inputs.ticket }}
+        run: /usr/local/bin/hgci-job
+  go:
+    needs: release-access
+    if: "${{ inputs.ticket == '' && vars.HGCI_RELEASE_SHA == github.sha && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}"
+    runs-on: ${{ inputs.ticket != '' && 'hgdev-build' || 'hgdev-release-ubuntu-24.04' }}
+    name: Go ${{ matrix.go }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1.22 is the oldest Go the README promises; stable is what releases are built with.
+        go: ["1.22", stable]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false # the standard library is the only dependency
+      # The page's script checks run under node; with CI set, a missing node fails them.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: lts/*
+      - name: Formatting
+        if: matrix.go == 'stable'
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::not gofmt-ed: $unformatted"
+            exit 1
+          fi
+      - name: Vet, tests, and builds for ARM64 and MIPS
+        run: make test
+
+  shell:
+    needs: release-access
+    if: "${{ inputs.ticket == '' && vars.HGCI_RELEASE_SHA == github.sha && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}"
+    runs-on: ${{ inputs.ticket != '' && 'hgdev-build' || 'hgdev-release-ubuntu-24.04' }}
+    name: Shell scripts
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          make shellcheck
+
+  packages:
+    needs: release-access
+    if: "${{ inputs.ticket == '' && vars.HGCI_RELEASE_SHA == github.sha && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}"
+    runs-on: ${{ inputs.ticket != '' && 'hgdev-build' || 'hgdev-release-ubuntu-24.04' }}
+    name: Packages, Entware's opkg, install.sh
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Package tests (Docker)
+        run: make package-test
